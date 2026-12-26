@@ -47,7 +47,8 @@ class BotConfig:
     user_daily_transfer_limit: int = 5
     notify_admin_on_user_transfer: bool = True
     ingest_source: str = "both"  # both | emby | organize
-    enable_plugin_ingest_broadcast: bool = False
+    broadcast_to_whitelist_users: bool = True
+    broadcast_to_admins: bool = False
     notify_subscribers_dm: bool = True
     notify_tv_each_episode: bool = True
     notify_initial_items: bool = False
@@ -599,7 +600,7 @@ class UserBotEngine:
             f"• TgtoDrive 连接：{escape_html(cap_text)}",
             f"• 访问权限模式：<code>{escape_html(self.config.access_mode)}</code>（管理员 {len(self.config.admin_user_ids)} / 表单白名单 {len(self.config.allowed_user_ids)} / 动态白名单 {len(self.storage.list_whitelist())}）",
             f"• 完结直搜网盘：<code>{escape_html(self.config.preferred_provider or '不限')}</code> | RE0 积分上限：<b>{self.config.max_re0_points}</b> | 普通用户每日限额：<b>{self.config.user_daily_transfer_limit}</b> 次",
-            f"• 入库监听源：<code>{escape_html(self.config.ingest_source)}</code> | 插件群入库广播：{'开启' if self.config.enable_plugin_ingest_broadcast else '关闭（使用主程序自带通知）'}",
+            f"• 入库监听源：<code>{escape_html(self.config.ingest_source)}</code> | 群广播目标：<b>{len(self.config.broadcast_chat_ids)}</b> | 推白名单用户：{'开启' if self.config.broadcast_to_whitelist_users else '关闭'} | 推管理员：{'开启' if self.config.broadcast_to_admins else '关闭'}",
             f"• 已知用户：<b>{stats['users']}</b> | 已记录入库：<b>{stats['seen_ingests']}</b>",
             f"• 求片/提醒统计：待处理 <b>{stats['requested']}</b> / 待入库 <b>{stats['transferred'] + stats['watching']}</b> / 已入库 <b>{stats['in_library']}</b>",
             f"• 本次运行指标：消息 {self.metrics['updates_processed']} / 搜片 {self.metrics['searches']} / 搜资源 {self.metrics['resource_searches']} / 转存 {self.metrics['transfers_submitted']} / 通知 {self.metrics['ingests_notified']}",
@@ -1452,23 +1453,30 @@ class UserBotEngine:
             if item.get("episode_title"):
                 ep_line += f" · {item['episode_title']}"
         elif item.get("season") is not None:
-            ep_line = f"第 {int(item['season'])} 季"
+            ep_line = f"S{int(item['season']):02d}"
 
+        year_part = f" ({item['year']})" if item.get("year") else ""
+        ep_head = f" {ep_line}" if ep_line else ""
         lines = [
-            "🎉 <b>新片入库成功</b>",
-            f"🎬 <b>{escape_html(item['title'])}</b>" + (f" ({escape_html(item['year'])})" if item.get("year") else ""),
-            f"📂 类型：{type_cn}" + (f" | 剧集：{escape_html(ep_line)}" if ep_line else ""),
-            f"🛰 来源：{escape_html(item['source_label'])}"
-            + (f" | TMDB：<code>{escape_html(str(item['tmdb_id']))}</code>" if item.get("tmdb_id") else ""),
+            f"📺 <b>新片入库：{escape_html(item['title'])}{escape_html(year_part)}{escape_html(ep_head)}</b>",
+            f"☁️ 来源：{escape_html(item['source_label'])}",
+            f"📁 分类：{escape_html(item.get('category_label') or type_cn)}",
         ]
+        if item.get("quality_label"):
+            lines.append(f"🎞️ 版本：{escape_html(item['quality_label'])}")
+        if item.get("size_label"):
+            lines.append(f"💾 体积：{escape_html(item['size_label'])}")
+        if item.get("tmdb_id"):
+            lines.append(f"🎬 影号：<code>{escape_html(str(item['tmdb_id']))}</code>")
+        if item.get("release_group"):
+            lines.append(f"👥 组名：{escape_html(item['release_group'])}")
         if item.get("created_at"):
             lines.append(f"🕒 时间：{escape_html(item['created_at'])}")
         message = "\n".join(lines)
+        poster_url = item.get("poster_url", "")
+        notified_chats: set[str] = set()
 
-        # 群/频道全量入库通知默认由 TgtoDrive 主程序自带通知机器人发送，避免重复刷屏；仅在手动开启插件广播开关时发送
-        if self.config.enable_plugin_ingest_broadcast and self.config.broadcast_chat_ids:
-            self._broadcast_message(message, poster_url=item.get("poster_url", ""))
-
+        # 1. 优先精准私聊提交过该片求片/转存/搭车提醒的用户（自动去重，不重复发两条）
         matched_subs = self.storage.find_matching_active_subscriptions(
             item.get("tmdb_id"),
             item.get("media_type", "movie"),
@@ -1488,16 +1496,48 @@ class UserBotEngine:
                 last_notified_fp=item["fingerprint"],
                 last_note=f"已入库：{ep_line or '完整作品'}",
             )
-            if self.config.notify_subscribers_dm and sub.get("tg_chat_id"):
+            sub_chat_id = str(sub.get("tg_chat_id") or "")
+            if self.config.notify_subscribers_dm and sub_chat_id and sub_chat_id not in notified_chats:
                 dm_text = f"🔔 <b>你求片/转存的作品已入库！</b>\n\n{message}"
-                dm_poster = item.get("poster_url") or sub.get("poster_url") or ""
+                dm_poster = poster_url or sub.get("poster_url") or ""
                 try:
                     if dm_poster:
-                        self.tg.send_photo(sub["tg_chat_id"], dm_poster, dm_text)
+                        self.tg.send_photo(sub_chat_id, dm_poster, dm_text)
                     else:
-                        self.tg.send_message(sub["tg_chat_id"], dm_text)
+                        self.tg.send_message(sub_chat_id, dm_text)
+                    notified_chats.add(sub_chat_id)
                 except TelegramAPIError as exc:
                     self.log(f"[warn] 私聊通知用户 {sub['tg_user_id']} 失败：{exc}")
+
+        # 2. 广播到配置的所有群组/频道（补足主程序仅能通知单一目标的限制）
+        if self.config.broadcast_chat_ids:
+            self._broadcast_message(message, poster_url=poster_url)
+            for raw_target in self.config.broadcast_chat_ids:
+                cid, _ = parse_chat_target(raw_target)
+                if cid:
+                    notified_chats.add(cid)
+
+        # 3. 广播私聊给所有白名单普通用户（以及按需给全部管理员），已收过专属提醒的自动跳过
+        dm_targets: list[str] = []
+        if self.config.broadcast_to_whitelist_users:
+            dm_targets.extend(sorted(self.config.allowed_user_ids))
+            dm_targets.extend(item_w["tg_user_id"] for item_w in self.storage.list_whitelist())
+        if self.config.broadcast_to_admins:
+            dm_targets.extend(sorted(self.config.admin_user_ids))
+
+        for uid in dict.fromkeys(dm_targets):
+            if not uid or uid in notified_chats:
+                continue
+            if not self.config.broadcast_to_admins and self.is_admin(uid):
+                continue
+            try:
+                if poster_url:
+                    self.tg.send_photo(uid, poster_url, message)
+                else:
+                    self.tg.send_message(uid, message)
+                notified_chats.add(uid)
+            except TelegramAPIError as exc:
+                self.log(f"[warn] 广播入库通知给用户 {uid} 失败：{exc}")
 
     def _broadcast_message(self, text: str, poster_url: str = "") -> int:
         sent = 0

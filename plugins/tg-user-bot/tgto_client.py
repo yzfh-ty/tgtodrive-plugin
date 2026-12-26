@@ -283,8 +283,13 @@ def normalize_ingest_item(raw: dict[str, Any], origin: str) -> dict[str, Any] | 
     ).strip()
     raw_id = str(_pick_first(raw, "Id", "id", "item_id", "record_id", "SeriesId", default="")).strip()
     poster_url = _normalize_poster(
-        _pick_first(raw, "poster_url", "poster_path", "poster", "image_url", "thumb_url")
+        _pick_first(raw, "poster_url", "poster_path", "poster", "backdrop_url", "image_url", "thumb_url")
     )
+    cloud_source = str(_pick_first(raw, "source", "cloud_source", "provider", "drive", default="")).strip()
+    category_label = str(_pick_first(raw, "category_path", "category_name", "library_name", "category", default="")).strip()
+    quality_label = str(_pick_first(raw, "resolution", "quality", "edition", "version", default="")).strip()
+    size_label = str(_pick_first(raw, "size_text", "file_size_text", "size", "total_size", default="")).strip()
+    release_group = str(_pick_first(raw, "release_group", "group_name", "group", default="")).strip()
 
     if tmdb_id is not None:
         fingerprint = f"tmdb:{media_type}:{tmdb_id}:s{season or 0}:e{episode or 0}"
@@ -306,7 +311,11 @@ def normalize_ingest_item(raw: dict[str, Any], origin: str) -> dict[str, Any] | 
         "episode": episode,
         "created_at": created_at,
         "poster_url": poster_url,
-        "source_label": "Emby 媒体库" if origin == "emby" else "网盘整理入库",
+        "source_label": cloud_source or ("Emby 媒体库" if origin == "emby" else "网盘整理入库"),
+        "category_label": category_label,
+        "quality_label": quality_label,
+        "size_label": size_label,
+        "release_group": release_group,
     }
 
 

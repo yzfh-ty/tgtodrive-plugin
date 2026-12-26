@@ -213,13 +213,15 @@ class TestTgUserBot(unittest.TestCase):
 
         config = BotConfig(
             admin_user_ids={"1001"},
-            allowed_user_ids={"2002"},
+            allowed_user_ids={"2002", "2003"},
             broadcast_chat_ids=["-100999999:5"],
             access_mode="whitelist",
             preferred_provider="115",
             max_re0_points=50,
             user_daily_transfer_limit=1,
             notify_admin_on_user_transfer=True,
+            broadcast_to_whitelist_users=True,
+            broadcast_to_admins=False,
             notify_subscribers_dm=True,
         )
         engine = UserBotEngine(tg=tg, tgto=tgto, storage=self.storage, config=config, log=lambda _: None)
@@ -313,7 +315,7 @@ class TestTgUserBot(unittest.TestCase):
         self.assertTrue(any(m["chat_id"] == "1001" and "自主转存" in m["text"] for m in tg.sent_messages))
         self.assertTrue(any("已达上限" in c["text"] for c in tg.answered_callbacks))
 
-        # 3. 整理入库后：默认不发重复群广播（由主程序自带通知负责），仅精准私聊提醒 2002
+        # 3. 整理入库后：群广播 + 私聊提醒转存者 2002（不重复发两条） + 自动广播给白名单其他用户 2003，且不打扰已有主程序通知的管理员 1001
         tg.sent_messages.clear()
         tg.sent_photos.clear()
         tgto.emby_should_fail = True
@@ -324,11 +326,28 @@ class TestTgUserBot(unittest.TestCase):
 
         tgto.organize_history.insert(
             0,
-            normalize_ingest_item({"id": "new-1", "status": "success", "title": "沙丘2", "year": "2024", "tmdb_id": 693134}, "organize"),
+            normalize_ingest_item(
+                {
+                    "id": "new-1",
+                    "status": "success",
+                    "title": "沙丘2",
+                    "year": "2024",
+                    "tmdb_id": 693134,
+                    "source": "115网盘",
+                    "size": "32.5G",
+                },
+                "organize",
+            ),
         )
         self.assertEqual(engine.check_ingests(), 1)
-        self.assertFalse(any(m["chat_id"] == "-100999999" for m in tg.sent_messages))
-        self.assertTrue(any(p["chat_id"] == "2002" and "已入库" in p["caption"] for p in tg.sent_photos))
+        self.assertTrue(any(m["chat_id"] == "-100999999" and m["message_thread_id"] == 5 for m in tg.sent_messages))
+        # 2002 只收到 1 条专属入库提醒（带海报），不重复收第 2 条
+        self.assertEqual(len([p for p in tg.sent_photos if p["chat_id"] == "2002"]), 1)
+        self.assertEqual(len([m for m in tg.sent_messages if m["chat_id"] == "2002"]), 0)
+        # 2003 作为白名单普通用户也收到新片入库私聊广播
+        self.assertTrue(any(m["chat_id"] == "2003" and "新片入库" in m["text"] and "32.5G" in m["text"] for m in tg.sent_messages))
+        # 管理员 1001 默认不重复收（broadcast_to_admins=False）
+        self.assertFalse(any(m["chat_id"] == "1001" for m in tg.sent_messages))
         self.assertEqual(self.storage.get_stats()["in_library"], 1)
 
     def test_ongoing_tv_notify_admin_and_manual_mark_in_library(self) -> None:
