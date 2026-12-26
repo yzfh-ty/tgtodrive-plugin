@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build & packaging outputs
+dist/
+build/
+
+# Local secrets & runtime data
+.env
+.env.*
+*.token
+settings.json
+.jobs.sqlite3
+.schedules.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
