@@ -350,7 +350,7 @@ class TestTgUserBot(unittest.TestCase):
         self.assertFalse(any(m["chat_id"] == "1001" for m in tg.sent_messages))
         self.assertEqual(self.storage.get_stats()["in_library"], 1)
 
-    def test_ongoing_tv_notify_admin_and_manual_mark_in_library(self) -> None:
+    def test_ongoing_tv_notify_admin_and_mark_added_then_auto_ingest(self) -> None:
         tg = FakeTelegramClient()
         tgto = FakeTgtoClient()
         tgto.search_results = [
@@ -405,10 +405,9 @@ class TestTgUserBot(unittest.TestCase):
         admin_kb = tg.sent_photos[1]["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(user_kb), 1)
         self.assertTrue(user_kb[0][0]["callback_data"].startswith("sub:"))
-        # 管理员保留强制搜资源按钮
         self.assertTrue(any(row[0]["callback_data"].startswith("rs:") for row in admin_kb))
 
-        # 2. 普通用户点提交求片 -> 通知管理员卡片包含“已入库（通知用户）”与网页直达链接
+        # 2. 普通用户点提交求片 -> 通知管理员卡片包含“✅ 已添加（通知用户）”、“❌ 暂不收录”与网页直达链接
         sub_cb = user_kb[0][0]["callback_data"]
         tg.sent_messages.clear()
         tg.updates = [
@@ -425,32 +424,56 @@ class TestTgUserBot(unittest.TestCase):
         engine.poll_updates_once()
         admin_card = [m for m in tg.sent_messages if m["chat_id"] == "1001"][0]
         card_kb = admin_card["reply_markup"]["inline_keyboard"]
-        # 按钮已合并：第一行仅“🎉 已入库（通知用户）”与“❌ 暂不收录”，第二行为网页跳转
-        mklib_cb = card_kb[0][0]["callback_data"]
-        self.assertTrue(mklib_cb.startswith("mklib:"))
+        added_cb = card_kb[0][0]["callback_data"]
+        self.assertTrue(added_cb.startswith("added:"))
         self.assertTrue(card_kb[0][1]["callback_data"].startswith("rj:"))
         self.assertEqual(card_kb[1][0]["url"], "https://tgto.example.com")
 
-        # 3. 管理员点击“🎉 已入库（通知用户）” -> 仅私聊通知 2002，不触发群广播
+        # 3. 管理员点击“✅ 已添加（通知用户）” -> 状态变为 watching（非 in_library），私聊告知用户等待主程序入库
         tg.sent_messages.clear()
         tg.sent_photos.clear()
         tg.updates = [
             {
                 "update_id": 23,
                 "callback_query": {
-                    "id": "cq_mklib",
-                    "data": mklib_cb,
+                    "id": "cq_added",
+                    "data": added_cb,
                     "from": {"id": 1001, "username": "boss", "first_name": "Boss"},
                     "message": {"chat": {"id": 1001, "type": "private"}},
                 },
             }
         ]
         engine.poll_updates_once()
-        self.assertEqual(self.storage.get_stats()["in_library"], 1)
-        self.assertTrue(any(p["chat_id"] == "2002" and "已入库" in p["caption"] for p in tg.sent_photos))
-        # 验证不会误向广播群发送消息
+        self.assertEqual(self.storage.get_stats()["watching"], 1)
+        self.assertEqual(self.storage.get_stats()["in_library"], 0)
+        self.assertTrue(any(m["chat_id"] == "2002" and "管理员已添加" in m["text"] for m in tg.sent_messages))
         self.assertFalse(any(m["chat_id"] == "-100999999" for m in tg.sent_messages))
-        self.assertFalse(any(p["chat_id"] == "-100999999" for p in tg.sent_photos))
+
+        # 4. 之后主程序 Emby 监测到真正入库 -> 自动群广播 + 自动私聊通知 2002 入库
+        tg.sent_messages.clear()
+        tg.sent_photos.clear()
+        tgto.emby_latest = [
+            normalize_ingest_item({"Id": "e-0", "Type": "Movie", "Name": "基线旧片", "ProviderIds": {"Tmdb": "1"}}, "emby")
+        ]
+        engine.check_ingests()
+        tgto.emby_latest.insert(
+            0,
+            normalize_ingest_item(
+                {
+                    "Id": "e-1",
+                    "Type": "Episode",
+                    "SeriesName": "连载新剧",
+                    "Name": "第一集",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                    "ProviderIds": {"Tmdb": "108545"},
+                },
+                "emby",
+            ),
+        )
+        self.assertEqual(engine.check_ingests(), 1)
+        self.assertTrue(any(m["chat_id"] == "-100999999" and "S01E01" in m["text"] for m in tg.sent_messages))
+        self.assertTrue(any(p["chat_id"] == "2002" and "已入库" in p["caption"] for p in tg.sent_photos))
 
     def test_strict_whitelist_blocks_unlisted_users_and_dynamic_allow_revoke(self) -> None:
         tg = FakeTelegramClient()

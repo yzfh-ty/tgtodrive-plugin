@@ -20,7 +20,7 @@ from tgto_client import TgtoAPIError, TgtoDriveClient, evaluate_completion_statu
 STATUS_LABELS = {
     "requested": "⏳ 已通知管理员",
     "transferred": "☁️ 已转存（等待入库）",
-    "watching": "🔔 等待入库提醒",
+    "watching": "📌 已添加（等待入库）",
     "in_library": "✅ 已入库",
     "cancelled": "🗑 已取消/暂不收录",
 }
@@ -514,8 +514,13 @@ class UserBotEngine:
                 f"• <b>#{sub['id']} {escape_html(sub['title'])}</b> ({escape_html(sub.get('year') or '-')}) "
                 f"· {status_cn} · 申请人：{escape_html(user_tag)}"
             )
-            rows.append([{"text": f"🎉 标记 #{sub['id']} {sub['title'][:14]} 已入库", "callback_data": f"mklib:{sub['id']}"}])
-        self.tg.send_message(chat_id, "\n".join(lines), reply_markup=build_inline_keyboard(rows[:10]))
+            if sub["status"] == "requested":
+                rows.append([{"text": f"✅ 标记 #{sub['id']} {sub['title'][:14]} 已添加", "callback_data": f"added:{sub['id']}"}])
+        self.tg.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=build_inline_keyboard(rows[:10]) if rows else None,
+        )
 
     def _cmd_admin_allow(self, chat_id: str, admin_id: str, arg: str) -> None:
         targets = parse_csv_tokens(arg)
@@ -669,8 +674,8 @@ class UserBotEngine:
             self._cb_cancel_sub(cq_id, chat_id, user_id, param)
         elif action == "rj":
             self._cb_admin_reject_request(cq_id, chat_id, user_id, param)
-        elif action == "mklib":
-            self._cb_admin_mark_in_library(cq_id, chat_id, user_id, param)
+        elif action == "added":
+            self._cb_admin_mark_added(cq_id, chat_id, user_id, param)
         elif action == "wla":
             self._cb_admin_whitelist(cq_id, chat_id, user_id, param, allow=True)
         elif action == "wlr":
@@ -1297,8 +1302,8 @@ class UserBotEngine:
             except TelegramAPIError:
                 pass
 
-    def _cb_admin_mark_in_library(self, cq_id: str, chat_id: str, user_id: str, sub_id_str: str) -> None:
-        """管理员手动点击“已入库” -> 标记完成并仅私聊通知该求片用户（不重复群广播）。"""
+    def _cb_admin_mark_added(self, cq_id: str, chat_id: str, user_id: str, sub_id_str: str) -> None:
+        """管理员点击“已添加” -> 标记为已添加等待入库并私聊通知用户，最终入库状态由主程序自动检测。"""
         if not self.is_admin(user_id):
             self.tg.answer_callback_query(cq_id, "仅管理员可操作", show_alert=True)
             return
@@ -1309,44 +1314,43 @@ class UserBotEngine:
         if not sub:
             self.tg.answer_callback_query(cq_id, "记录不存在")
             return
+        if sub["status"] == "watching":
+            self.tg.answer_callback_query(cq_id, "该记录已标记为已添加，无需重复通知", show_alert=True)
+            return
         if sub["status"] == "in_library":
-            self.tg.answer_callback_query(cq_id, "该记录已标记过已入库，无需重复通知", show_alert=True)
+            self.tg.answer_callback_query(cq_id, "该作品已检测到入库", show_alert=True)
             return
 
         self.storage.update_subscription(
             int(sub["id"]),
-            status="in_library",
-            last_note="管理员手动确认已入库",
+            status="watching",
+            last_note="管理员已添加，等待主程序入库",
         )
-        self.tg.answer_callback_query(cq_id, "已标记入库并私聊通知用户")
+        self.tg.answer_callback_query(cq_id, "已标记为已添加并通知用户")
 
         notified_ok = False
         if sub.get("tg_chat_id"):
             year_part = f" ({escape_html(sub['year'])})" if sub.get("year") else ""
             dm_text = (
-                f"🎉 <b>你求片/订阅的作品已入库！</b>\n\n"
+                f"✅ <b>管理员已添加你的求片 / 订阅</b>\n\n"
                 f"🎬 <b>{escape_html(sub['title'])}</b>{year_part}\n"
-                "管理员已确认入库完成，现在可以打开 Emby 观看啦！"
+                "管理员已在主程序为你添加处理，等影片完成入库后会自动通知你！"
             )
             try:
-                if sub.get("poster_url"):
-                    self.tg.send_photo(sub["tg_chat_id"], sub["poster_url"], dm_text)
-                else:
-                    self.tg.send_message(sub["tg_chat_id"], dm_text)
+                self.tg.send_message(sub["tg_chat_id"], dm_text)
                 notified_ok = True
-                self.metrics["ingests_notified"] += 1
             except TelegramAPIError as exc:
-                self.log(f"[warn] 手动通知用户 {sub['tg_user_id']} 已入库失败：{exc}")
+                self.log(f"[warn] 通知用户 {sub['tg_user_id']} 已添加失败：{exc}")
 
         if notified_ok:
             self.tg.send_message(
                 chat_id,
-                f"🎉 已将 <b>#{sub['id']} {escape_html(sub['title'])}</b> 标记为已入库，并已私聊通知申请人。",
+                f"✅ 已将 <b>#{sub['id']} {escape_html(sub['title'])}</b> 标记为「已添加」并已私聊通知申请人，后续入库后将由系统自动推送通知。",
             )
         else:
             self.tg.send_message(
                 chat_id,
-                f"⚠️ 已将 <b>#{sub['id']} {escape_html(sub['title'])}</b> 标记为已入库，但未能私聊送达申请人（可能对方已停用机器人）。",
+                f"⚠️ 已将 <b>#{sub['id']} {escape_html(sub['title'])}</b> 标记为「已添加」，但未能私聊送达申请人。",
             )
 
     def _send_admin_request_card(self, admin_chat_id: str, sub: dict[str, Any], is_feedback: bool = False) -> None:
@@ -1366,11 +1370,11 @@ class UserBotEngine:
             f"• 作品：<b>{escape_html(sub['title'])}</b>" + (f" ({escape_html(sub['year'])})" if sub.get("year") else "") + "\n"
             f"• 类型：{type_cn} | TMDB：<code>{escape_html(str(sub.get('tmdb_id') or '-'))}</code>\n"
             f"• 申请人：{escape_html(user_label)}\n\n"
-            "💡 请前往 TgtoDrive 主程序网页配置订阅或转存；若需手动告知用户已完成，可点击下方按钮。"
+            "💡 请前往 TgtoDrive 主程序网页配置订阅或转存；添加完成后可点「已添加」通知用户，实际入库通知将由主程序入库监测自动触发。"
         )
         rows: list[list[dict[str, str]]] = [
             [
-                {"text": "🎉 已入库（通知用户）", "callback_data": f"mklib:{sub['id']}"},
+                {"text": "✅ 已添加（通知用户）", "callback_data": f"added:{sub['id']}"},
                 {"text": "❌ 暂不收录", "callback_data": f"rj:{sub['id']}"},
             ]
         ]
