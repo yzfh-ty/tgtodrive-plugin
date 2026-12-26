@@ -291,16 +291,18 @@ def normalize_ingest_item(raw: dict[str, Any], origin: str) -> dict[str, Any] | 
     size_label = str(_pick_first(raw, "size_text", "file_size_text", "size", "total_size", default="")).strip()
     release_group = str(_pick_first(raw, "release_group", "group_name", "group", default="")).strip()
 
+    title_fingerprint = f"title:{media_type}:{normalize_title(display_title)}:{year}:s{season or 0}:e{episode or 0}"
     if tmdb_id is not None:
         fingerprint = f"tmdb:{media_type}:{tmdb_id}:s{season or 0}:e{episode or 0}"
     else:
-        fingerprint = f"title:{media_type}:{normalize_title(display_title)}:{year}:s{season or 0}:e{episode or 0}"
+        fingerprint = title_fingerprint
 
     unique_key = f"{origin}:{raw_id}" if raw_id else f"{origin}:{fingerprint}"
     return {
         "origin": origin,
         "unique_key": unique_key,
         "fingerprint": fingerprint,
+        "title_fingerprint": title_fingerprint,
         "raw_id": raw_id,
         "tmdb_id": tmdb_id,
         "media_type": media_type,

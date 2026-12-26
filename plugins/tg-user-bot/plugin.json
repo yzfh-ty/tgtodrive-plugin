@@ -3,7 +3,7 @@
   "id": "tg-user-bot",
   "name": "Telegram 用户交互与入库通知机器人",
   "version": "0.0.1",
-  "description": "面向普通用户与管理员的同一 Telegram 机器人：严格白名单按 TG ID 分权；已上映电影与已完结剧集支持直搜 RE0/观影并转存到 115（受积分与每日限额保护）；连载剧集与未上映电影走求片通知管理员（支持点击「已添加」告知用户，实际入库由主程序监测自动通知）；新片入库自动广播白名单用户与群组。",
+  "description": "面向普通用户与管理员的同一 Telegram 机器人：严格白名单按 TG ID 分权；已上映电影与已完结剧集支持直搜 RE0/观影（智能排序翻页、免费源直存、RE0 二次确认与积分上限保护）；连载剧集走求片通知管理员；新片入库按剧集自动合并、双指纹去重并推送白名单用户与群组。",
   "author": "yzfh",
   "entry": "plugin.py",
   "timeout": 0,
@@ -146,17 +146,7 @@
       "min": 0,
       "max": 100000,
       "step": 1,
-      "help": "调用 RE0 转存时强制传递积分上限保护，避免意外扣除高额积分。"
-    },
-    {
-      "name": "user_daily_transfer_limit",
-      "label": "普通用户每日转存/离线次数上限",
-      "type": "number",
-      "default": 5,
-      "min": 1,
-      "max": 200,
-      "step": 1,
-      "help": "按北京时间自然日统计，仅限制白名单普通用户，管理员不受限制。"
+      "help": "调用 RE0 转存时强制传递积分上限保护，且 RE0 转存前会弹窗二次确认防误触。"
     },
     {
       "name": "notify_admin_on_user_transfer",
@@ -169,9 +159,10 @@
       "name": "ingest_source",
       "label": "入库成功监听数据源",
       "type": "select",
-      "default": "both",
+      "default": "emby_first",
       "options": [
-        {"label": "双源监听（Emby 最近入库 + 网盘整理历史，自动去重与降级）", "value": "both"},
+        {"label": "Emby 优先，不可用时自动降级整理历史（推荐：防重复且确保可播）", "value": "emby_first"},
+        {"label": "双源监听（Emby + 网盘整理历史，双指纹去重）", "value": "both"},
         {"label": "仅监听 Emby 最近入库（/api/emby/latest）", "value": "emby"},
         {"label": "仅监听网盘整理历史（/api/organize-history）", "value": "organize"}
       ]
@@ -327,7 +318,7 @@
           },
           {
             "type": "group",
-            "label": "完结直搜与转存限额",
+            "label": "完结直搜与转存",
             "children": [
               {
                 "type": "grid",
@@ -337,14 +328,7 @@
                   {"type": "field", "name": "resource_sources"}
                 ]
               },
-              {
-                "type": "grid",
-                "columns": 2,
-                "children": [
-                  {"type": "field", "name": "max_re0_points"},
-                  {"type": "field", "name": "user_daily_transfer_limit"}
-                ]
-              },
+              {"type": "field", "name": "max_re0_points"},
               {"type": "field", "name": "notify_admin_on_user_transfer"}
             ]
           },

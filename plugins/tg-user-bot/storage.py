@@ -1,7 +1,6 @@
 """基于 SQLite 的持久化存储层（保存在 context['data_dir'] 中）。"""
 from __future__ import annotations
 
-import datetime
 import json
 import secrets
 import sqlite3
@@ -44,6 +43,7 @@ class BotStorage:
                 username TEXT NOT NULL DEFAULT '',
                 first_name TEXT NOT NULL DEFAULT '',
                 last_chat_id TEXT NOT NULL DEFAULT '',
+                dm_unreachable INTEGER NOT NULL DEFAULT 0,
                 last_seen_at INTEGER NOT NULL
             );
 
@@ -57,11 +57,13 @@ class BotStorage:
             CREATE TABLE IF NOT EXISTS seen_ingests (
                 unique_key TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL,
+                title_fingerprint TEXT NOT NULL DEFAULT '',
                 origin TEXT NOT NULL,
                 title TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_seen_ingests_fp ON seen_ingests(fingerprint);
+            CREATE INDEX IF NOT EXISTS idx_seen_ingests_tfp ON seen_ingests(title_fingerprint);
 
             CREATE TABLE IF NOT EXISTS subscriptions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,17 +96,6 @@ class BotStorage:
                 expires_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_cache_exp ON action_cache(expires_at);
-
-            CREATE TABLE IF NOT EXISTS transfer_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tg_user_id TEXT NOT NULL,
-                day_key TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                title TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_transfer_user_day ON transfer_logs(tg_user_id, day_key);
             """
         )
         self._conn.commit()
@@ -137,17 +128,37 @@ class BotStorage:
         now = int(time.time())
         self._conn.execute(
             """
-            INSERT INTO users(tg_user_id, username, first_name, last_chat_id, last_seen_at)
-            VALUES(?, ?, ?, ?, ?)
+            INSERT INTO users(tg_user_id, username, first_name, last_chat_id, dm_unreachable, last_seen_at)
+            VALUES(?, ?, ?, ?, 0, ?)
             ON CONFLICT(tg_user_id) DO UPDATE SET
                 username = excluded.username,
                 first_name = excluded.first_name,
                 last_chat_id = excluded.last_chat_id,
+                dm_unreachable = 0,
                 last_seen_at = excluded.last_seen_at
             """,
             (str(tg_user_id), username or "", first_name or "", str(chat_id), now),
         )
         self._conn.commit()
+
+    def mark_user_dm_unreachable(self, tg_user_id: str) -> None:
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO users(tg_user_id, username, first_name, last_chat_id, dm_unreachable, last_seen_at)
+            VALUES(?, '', '', ?, 1, ?)
+            ON CONFLICT(tg_user_id) DO UPDATE SET dm_unreachable = 1
+            """,
+            (str(tg_user_id), str(tg_user_id), now),
+        )
+        self._conn.commit()
+
+    def is_user_dm_unreachable(self, tg_user_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT dm_unreachable FROM users WHERE tg_user_id = ?",
+            (str(tg_user_id),),
+        ).fetchone()
+        return bool(row and int(row["dm_unreachable"]) == 1)
 
     def get_user(self, tg_user_id: str) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM users WHERE tg_user_id = ?", (str(tg_user_id),)).fetchone()
@@ -193,23 +204,40 @@ class BotStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    # ---------- Seen Ingests ----------
+    # ---------- Seen Ingests (Dual Fingerprint) ----------
 
-    def is_ingest_seen(self, unique_key: str, fingerprint: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM seen_ingests WHERE unique_key = ? OR fingerprint = ? LIMIT 1",
-            (unique_key, fingerprint),
-        ).fetchone()
+    def is_ingest_seen(self, unique_key: str, fingerprint: str, title_fingerprint: str = "") -> bool:
+        if title_fingerprint:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM seen_ingests
+                WHERE unique_key = ? OR fingerprint = ? OR title_fingerprint = ? OR fingerprint = ?
+                LIMIT 1
+                """,
+                (unique_key, fingerprint, title_fingerprint, title_fingerprint),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM seen_ingests WHERE unique_key = ? OR fingerprint = ? LIMIT 1",
+                (unique_key, fingerprint),
+            ).fetchone()
         return row is not None
 
-    def mark_ingest_seen(self, unique_key: str, fingerprint: str, origin: str, title: str) -> None:
+    def mark_ingest_seen(
+        self,
+        unique_key: str,
+        fingerprint: str,
+        origin: str,
+        title: str,
+        title_fingerprint: str = "",
+    ) -> None:
         now = int(time.time())
         self._conn.execute(
             """
-            INSERT OR IGNORE INTO seen_ingests(unique_key, fingerprint, origin, title, created_at)
-            VALUES(?, ?, ?, ?, ?)
+            INSERT OR IGNORE INTO seen_ingests(unique_key, fingerprint, title_fingerprint, origin, title, created_at)
+            VALUES(?, ?, ?, ?, ?, ?)
             """,
-            (unique_key, fingerprint, origin, title, now),
+            (unique_key, fingerprint, title_fingerprint or fingerprint, origin, title, now),
         )
         self._conn.commit()
 
@@ -498,27 +526,4 @@ class BotStorage:
 
     def prune_expired_actions(self) -> None:
         self._conn.execute("DELETE FROM action_cache WHERE expires_at < ?", (int(time.time()),))
-        self._conn.commit()
-
-    # ---------- Daily User Transfer Quota ----------
-
-    @staticmethod
-    def _today_bj_key() -> str:
-        return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
-
-    def count_user_transfers_today(self, tg_user_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM transfer_logs WHERE tg_user_id = ? AND day_key = ?",
-            (str(tg_user_id), self._today_bj_key()),
-        ).fetchone()
-        return int(row["c"]) if row else 0
-
-    def record_user_transfer(self, tg_user_id: str, action_type: str, provider: str, title: str) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO transfer_logs(tg_user_id, day_key, action_type, provider, title, created_at)
-            VALUES(?, ?, ?, ?, ?, ?)
-            """,
-            (str(tg_user_id), self._today_bj_key(), action_type, provider, title[:300], int(time.time())),
-        )
         self._conn.commit()

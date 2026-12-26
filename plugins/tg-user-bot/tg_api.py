@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import time
 from typing import Any
 
 import requests
@@ -112,35 +113,48 @@ class TelegramBotClient:
     ) -> Any:
         url = f"{self._base_url}/{method}"
         timeout = (self._connect_timeout, read_timeout if read_timeout is not None else self._read_timeout)
-        try:
-            resp = self._session.post(
-                url,
-                json=payload or {},
-                timeout=timeout,
-                allow_redirects=False,
-            )
-        except requests.RequestException as exc:
-            raise TelegramAPIError(
-                f"Telegram API 网络请求失败（{method}）：{redact_secrets(str(exc), (self._token,))}"
-            ) from None
+        for attempt in range(2):
+            try:
+                resp = self._session.post(
+                    url,
+                    json=payload or {},
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                raise TelegramAPIError(
+                    f"Telegram API 网络请求失败（{method}）：{redact_secrets(str(exc), (self._token,))}"
+                ) from None
 
-        try:
-            data = resp.json()
-        except ValueError:
-            raise TelegramAPIError(
-                f"Telegram API 返回非 JSON 响应（{method}，HTTP {resp.status_code}）",
-                status_code=resp.status_code,
-            ) from None
+            try:
+                data = resp.json()
+            except ValueError:
+                raise TelegramAPIError(
+                    f"Telegram API 返回非 JSON 响应（{method}，HTTP {resp.status_code}）",
+                    status_code=resp.status_code,
+                ) from None
 
-        if not isinstance(data, dict) or not data.get("ok"):
-            desc = redact_secrets(str(data.get("description") if isinstance(data, dict) else data), (self._token,))
+            if isinstance(data, dict) and data.get("ok"):
+                return data.get("result")
+
             err_code = data.get("error_code") if isinstance(data, dict) else None
+            if (err_code == 429 or resp.status_code == 429) and attempt == 0:
+                params = data.get("parameters") if isinstance(data, dict) else None
+                retry_after = params.get("retry_after", 2) if isinstance(params, dict) else 2
+                try:
+                    wait_sec = max(1.0, min(float(retry_after), 10.0))
+                except (TypeError, ValueError):
+                    wait_sec = 2.0
+                time.sleep(wait_sec)
+                continue
+
+            desc = redact_secrets(str(data.get("description") if isinstance(data, dict) else data), (self._token,))
             raise TelegramAPIError(
                 f"Telegram API 调用失败（{method}，code={err_code or resp.status_code}）：{desc}",
                 status_code=resp.status_code,
                 error_code=err_code,
             )
-        return data.get("result")
+        raise TelegramAPIError(f"Telegram API 调用失败（{method}）")
 
     def get_me(self) -> dict[str, Any]:
         result = self._call("getMe")

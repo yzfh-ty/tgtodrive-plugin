@@ -44,9 +44,8 @@ class BotConfig:
     preferred_provider: str = "115"  # 115 | 123 | guangya | ""
     resource_sources: list[str] = dataclasses.field(default_factory=list)
     max_re0_points: int = 50
-    user_daily_transfer_limit: int = 5
     notify_admin_on_user_transfer: bool = True
-    ingest_source: str = "both"  # both | emby | organize
+    ingest_source: str = "emby_first"  # emby_first | both | emby | organize
     broadcast_to_whitelist_users: bool = True
     broadcast_to_admins: bool = False
     notify_subscribers_dm: bool = True
@@ -574,13 +573,23 @@ class UserBotEngine:
             f"• 表单静态白名单（{len(self.config.allowed_user_ids)}）：<code>{escape_html(', '.join(sorted(self.config.allowed_user_ids)) or '无')}</code>",
             f"• 动态白名单（{len(dyn)}）：",
         ]
+        rows: list[list[dict[str, str]]] = []
         if not dyn:
             lines.append("  （暂无）")
         else:
             for item in dyn[:30]:
                 tag = f"@{item['username']}" if item.get("username") else (item.get("first_name") or "")
                 lines.append(f"  - <code>{escape_html(item['tg_user_id'])}</code> {escape_html(tag)}")
-        self.tg.send_message(chat_id, "\n".join(lines))
+                if len(rows) < 10:
+                    label_suffix = f" ({tag[:12]})" if tag else ""
+                    rows.append(
+                        [{"text": f"🗑 移出 {item['tg_user_id']}{label_suffix}", "callback_data": f"wld:{item['tg_user_id']}"}]
+                    )
+        self.tg.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=build_inline_keyboard(rows) if rows else None,
+        )
 
     def _cmd_admin_check(self, chat_id: str) -> None:
         self.tg.send_message(chat_id, "🔄 正在立即执行一次入库巡检，请稍候…")
@@ -604,7 +613,7 @@ class UserBotEngine:
             "📊 <b>Bot 运行状态</b>",
             f"• TgtoDrive 连接：{escape_html(cap_text)}",
             f"• 访问权限模式：<code>{escape_html(self.config.access_mode)}</code>（管理员 {len(self.config.admin_user_ids)} / 表单白名单 {len(self.config.allowed_user_ids)} / 动态白名单 {len(self.storage.list_whitelist())}）",
-            f"• 完结直搜网盘：<code>{escape_html(self.config.preferred_provider or '不限')}</code> | RE0 积分上限：<b>{self.config.max_re0_points}</b> | 普通用户每日限额：<b>{self.config.user_daily_transfer_limit}</b> 次",
+            f"• 完结直搜网盘：<code>{escape_html(self.config.preferred_provider or '不限')}</code> | RE0 积分上限：<b>{self.config.max_re0_points}</b>",
             f"• 入库监听源：<code>{escape_html(self.config.ingest_source)}</code> | 群广播目标：<b>{len(self.config.broadcast_chat_ids)}</b> | 推白名单用户：{'开启' if self.config.broadcast_to_whitelist_users else '关闭'} | 推管理员：{'开启' if self.config.broadcast_to_admins else '关闭'}",
             f"• 已知用户：<b>{stats['users']}</b> | 已记录入库：<b>{stats['seen_ingests']}</b>",
             f"• 求片/提醒统计：待处理 <b>{stats['requested']}</b> / 待入库 <b>{stats['transferred'] + stats['watching']}</b> / 已入库 <b>{stats['in_library']}</b>",
@@ -662,6 +671,10 @@ class UserBotEngine:
             self._cb_media_detail(cq_id, chat_id, user_id, param)
         elif action == "rs":
             self._cb_resource_search(cq_id, chat_id, user_id, param)
+        elif action == "rsp":
+            self._cb_resource_page(cq_id, chat_id, user_id, msg, param)
+        elif action == "trc":
+            self._cb_confirm_transfer(cq_id, chat_id, user_id, param)
         elif action == "tr":
             self._cb_transfer_resource(cq_id, chat_id, user_id, username, first_name, param)
         elif action == "of":
@@ -680,8 +693,27 @@ class UserBotEngine:
             self._cb_admin_whitelist(cq_id, chat_id, user_id, param, allow=True)
         elif action == "wlr":
             self._cb_admin_whitelist(cq_id, chat_id, user_id, param, allow=False)
+        elif action == "wld":
+            self._cb_admin_remove_whitelist(cq_id, chat_id, user_id, param)
+        elif action == "noop":
+            self.tg.answer_callback_query(cq_id, "已取消操作")
         else:
             self.tg.answer_callback_query(cq_id, "未知操作")
+
+    def _cb_admin_remove_whitelist(self, cq_id: str, chat_id: str, admin_id: str, target_uid: str) -> None:
+        if not self.is_admin(admin_id):
+            self.tg.answer_callback_query(cq_id, "仅管理员可管理白名单", show_alert=True)
+            return
+        uid = target_uid.strip()
+        removed = self.storage.remove_whitelist(uid)
+        self.tg.answer_callback_query(cq_id, "已移出动态白名单" if removed else "用户不在动态白名单中")
+        if removed:
+            extra = (
+                "\n⚠️ 该 ID 仍在插件配置页的 `allowed_user_ids` 中，请同步删除。"
+                if uid in self.config.allowed_user_ids
+                else ""
+            )
+            self.tg.send_message(chat_id, f"🗑 已将 <code>{escape_html(uid)}</code> 移出动态白名单。{extra}")
 
     def _cb_request_access(
         self,
@@ -903,6 +935,172 @@ class UserBotEngine:
             "该片已有转存正在整理，进入 Emby 后会第一时间私聊通知你，无需重复转存！",
         )
 
+    @staticmethod
+    def _flatten_tag_values(val: Any) -> list[str]:
+        if isinstance(val, str) and val.strip():
+            return [val.strip()]
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if isinstance(x, (str, int, float)) and str(x).strip()]
+        return []
+
+    def _sort_resources(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        preferred = self.config.preferred_provider
+
+        def _score(res: dict[str, Any]) -> tuple[int, int, int, int]:
+            provider = str(res.get("provider") or "")
+            source = str(res.get("source") or "").lower()
+            targets = res.get("supported_targets") if isinstance(res.get("supported_targets"), list) else []
+            has_share = provider in ("115", "123", "guangya") and bool(res.get("share_url") or res.get("slug"))
+            has_offline = bool(targets and res.get("share_url"))
+
+            # 0: 首选网盘直存, 1: 其他网盘直存, 2: 首选网盘离线, 3: 其他网盘离线, 4: 网页/其他
+            if has_share and preferred and provider == preferred:
+                tier = 0
+            elif has_share:
+                tier = 1
+            elif has_offline and preferred and preferred in targets:
+                tier = 2
+            elif has_offline:
+                tier = 3
+            else:
+                tier = 4
+
+            pts_raw = res.get("points")
+            try:
+                pts = int(pts_raw) if pts_raw is not None else (1 if source == "re0" else 0)
+            except (TypeError, ValueError):
+                pts = 1 if source == "re0" else 0
+            # 免费（非 RE0 且 0 分）优先，其次按积分升序
+            is_paid = 1 if (source == "re0" or pts > 0) else 0
+
+            res_text = " ".join(self._flatten_tag_values(res.get("resolution")) + [str(res.get("title") or "")]).lower()
+            if "2160" in res_text or "4k" in res_text:
+                res_rank = 0
+            elif "1080" in res_text:
+                res_rank = 1
+            elif "720" in res_text:
+                res_rank = 2
+            else:
+                res_rank = 3
+            return (tier, is_paid, pts, res_rank)
+
+        return sorted(items, key=_score)
+
+    @staticmethod
+    def _source_short_label(source: str) -> str:
+        s = (source or "").strip().lower()
+        if s == "re0":
+            return "RE0"
+        if s == "guanying":
+            return "观影"
+        if s.startswith("plugin:"):
+            return s.split(":")[-1]
+        return source or "站点"
+
+    def _build_resource_page_view(
+        self,
+        user_id: str,
+        page_token: str,
+        media_meta: dict[str, Any],
+        res_items: list[dict[str, Any]],
+        page: int = 0,
+        page_size: int = 6,
+    ) -> tuple[str, dict[str, Any] | None]:
+        total = len(res_items)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = max(0, min(int(page), total_pages - 1))
+        start = page * page_size
+        slice_items = res_items[start : start + page_size]
+
+        title = str(media_meta.get("media_title") or "")
+        lines = [
+            f"📦 <b>RE0 / 观影资源结果：《{escape_html(title)}》</b>"
+            f"（共 {total} 条，第 {page + 1}/{total_pages} 页）\n"
+        ]
+        rows: list[list[dict[str, str]]] = []
+        for offset, res in enumerate(slice_items, start + 1):
+            r_title = str(res.get("title") or "未命名资源")
+            r_source = str(res.get("source") or "")
+            r_source_short = self._source_short_label(r_source)
+            r_provider = str(res.get("provider") or "")
+            r_link_type = str(res.get("link_type") or "")
+            r_size = str(res.get("size") or "")
+            r_points = res.get("points")
+            r_url = str(res.get("share_url") or "")
+            r_slug = str(res.get("slug") or "")
+            targets = res.get("supported_targets") if isinstance(res.get("supported_targets"), list) else []
+
+            tags: list[str] = []
+            tags.extend(self._flatten_tag_values(res.get("resolution"))[:1])
+            tags.extend(self._flatten_tag_values(res.get("subtitle_languages"))[:2])
+            if res.get("release_group"):
+                tags.append(str(res["release_group"]))
+            if r_size:
+                tags.append(r_size)
+            is_re0_cost = r_source.lower() == "re0" or (isinstance(r_points, (int, float)) and r_points > 0)
+            if r_points is not None:
+                cost_tag = f"RE0·{r_points}分" if r_source.lower() == "re0" else f"{r_points}分"
+                tags.append(f"🪙{cost_tag}")
+            elif r_source.lower() == "re0":
+                cost_tag = "RE0"
+                tags.append("🪙RE0")
+            else:
+                cost_tag = f"{r_source_short}·免费"
+
+            meta_line = f"{r_source_short} | {r_provider or r_link_type or '-'}" + (f" | {' · '.join(tags)}" if tags else "")
+            lines.append(f"{offset}. <b>{escape_html(r_title[:90])}</b>\n   {escape_html(meta_line)}")
+
+            if r_provider in ("115", "123", "guangya") and (r_url or r_slug):
+                payload = {
+                    **media_meta,
+                    "title": r_title,
+                    "source": r_source,
+                    "provider": r_provider,
+                    "share_url": r_url,
+                    "slug": r_slug,
+                    "size": r_size,
+                    "points": r_points,
+                }
+                if is_re0_cost:
+                    act_token = self.storage.put_action("transfer_confirm", user_id, payload, ttl_seconds=21600)
+                    rows.append([{"text": f"🪙 {offset}. {r_provider} · {cost_tag}", "callback_data": f"trc:{act_token}"}])
+                else:
+                    act_token = self.storage.put_action("transfer", user_id, payload, ttl_seconds=21600)
+                    rows.append([{"text": f"☁️ {offset}. {r_provider} · {cost_tag}", "callback_data": f"tr:{act_token}"}])
+            elif targets and r_url:
+                target_provider = (
+                    self.config.preferred_provider
+                    if self.config.preferred_provider in targets
+                    else str(targets[0])
+                )
+                if target_provider in ("115", "123", "guangya"):
+                    act_token = self.storage.put_action(
+                        "offline",
+                        user_id,
+                        {
+                            **media_meta,
+                            "title": r_title,
+                            "source": r_source,
+                            "provider": target_provider,
+                            "link": r_url,
+                        },
+                        ttl_seconds=21600,
+                    )
+                    rows.append([{"text": f"🧲 {offset}. 离线{target_provider} · {r_source_short}", "callback_data": f"of:{act_token}"}])
+            elif r_link_type == "page" and r_url.startswith(("http://", "https://")):
+                rows.append([{"text": f"🔗 {offset}. 打开来源页 ({r_source_short})", "url": r_url}])
+
+        if total_pages > 1:
+            nav_row: list[dict[str, str]] = []
+            if page > 0:
+                nav_row.append({"text": "⬅️ 上一页", "callback_data": f"rsp:{page_token}:{page - 1}"})
+            if page + 1 < total_pages:
+                nav_row.append({"text": "下一页 ➡️", "callback_data": f"rsp:{page_token}:{page + 1}"})
+            if nav_row:
+                rows.append(nav_row)
+
+        return "\n".join(lines), (build_inline_keyboard(rows) if rows else None)
+
     def _cb_resource_search(self, cq_id: str, chat_id: str, user_id: str, token: str) -> None:
         entry = self.storage.get_action(token)
         if not entry:
@@ -946,11 +1144,7 @@ class UserBotEngine:
             )
             return
 
-        lines = [f"📦 <b>RE0 / 观影资源结果：《{escape_html(item['title'])}》</b>（显示前 6 条）\n"]
-        if not self.is_admin(user_id):
-            used = self.storage.count_user_transfers_today(user_id)
-            lines.append(f"💡 今日已转存/离线：<b>{used}/{self.config.user_daily_transfer_limit}</b> 次（RE0 积分上限 {self.config.max_re0_points}）\n")
-        rows: list[list[dict[str, str]]] = []
+        sorted_items = self._sort_resources(res_items)[:30]
         media_meta = {
             "media_title": item.get("title", ""),
             "media_type": item.get("media_type", "movie"),
@@ -959,90 +1153,90 @@ class UserBotEngine:
             "poster_url": item.get("poster_url", ""),
             "is_completed": is_completed,
         }
-        for idx, res in enumerate(res_items[:6], 1):
-            r_title = str(res.get("title") or "未命名资源")
-            r_source = str(res.get("source") or "")
-            r_provider = str(res.get("provider") or "")
-            r_link_type = str(res.get("link_type") or "")
-            r_size = str(res.get("size") or "")
-            r_points = res.get("points")
-            r_url = str(res.get("share_url") or "")
-            r_slug = str(res.get("slug") or "")
-            targets = res.get("supported_targets") if isinstance(res.get("supported_targets"), list) else []
-
-            size_part = f" · {r_size}" if r_size else ""
-            pts_part = f" · 积分:{r_points}" if r_points is not None else ""
-            lines.append(
-                f"{idx}. <b>{escape_html(r_title[:90])}</b>\n"
-                f"   来源：{escape_html(r_source)} | 方式：{escape_html(r_link_type or r_provider or '-')}{escape_html(size_part)}{escape_html(pts_part)}"
-            )
-
-            if r_provider in ("115", "123", "guangya") and (r_url or r_slug):
-                act_token = self.storage.put_action(
-                    "transfer",
-                    user_id,
-                    {
-                        **media_meta,
-                        "title": r_title,
-                        "source": r_source,
-                        "provider": r_provider,
-                        "share_url": r_url,
-                        "slug": r_slug,
-                    },
-                    ttl_seconds=21600,
-                )
-                rows.append([{"text": f"☁️ {idx}. 转存到 {r_provider}", "callback_data": f"tr:{act_token}"}])
-            elif targets and r_url:
-                target_provider = (
-                    self.config.preferred_provider
-                    if self.config.preferred_provider in targets
-                    else str(targets[0])
-                )
-                if target_provider in ("115", "123", "guangya"):
-                    act_token = self.storage.put_action(
-                        "offline",
-                        user_id,
-                        {
-                            **media_meta,
-                            "title": r_title,
-                            "source": r_source,
-                            "provider": target_provider,
-                            "link": r_url,
-                        },
-                        ttl_seconds=21600,
-                    )
-                    rows.append([{"text": f"🧲 {idx}. 离线到 {target_provider}", "callback_data": f"of:{act_token}"}])
-            elif r_link_type == "page" and r_url.startswith(("http://", "https://")):
-                rows.append([{"text": f"🔗 {idx}. 打开来源页", "url": r_url}])
-
-        self.tg.send_message(
-            chat_id,
-            "\n".join(lines),
-            reply_markup=build_inline_keyboard(rows) if rows else None,
+        page_token = self.storage.put_action(
+            "res_page",
+            user_id,
+            {"media_meta": media_meta, "items": sorted_items},
+            ttl_seconds=21600,
         )
+        text, kb = self._build_resource_page_view(user_id, page_token, media_meta, sorted_items, page=0)
+        self.tg.send_message(chat_id, text, reply_markup=kb)
 
-    def _check_user_transfer_permission(
+    def _cb_resource_page(
         self,
         cq_id: str,
         chat_id: str,
         user_id: str,
-        username: str,
-        first_name: str,
+        msg: dict[str, Any],
+        param: str,
+    ) -> None:
+        page_token, _, page_str = param.partition(":")
+        if not page_token or not page_str.isdigit():
+            self.tg.answer_callback_query(cq_id, "分页参数无效")
+            return
+        entry = self.storage.get_action(page_token)
+        if not entry:
+            self.tg.answer_callback_query(cq_id, "该列表已过期，请重新检索", show_alert=True)
+            return
+        payload = entry["payload"]
+        text, kb = self._build_resource_page_view(
+            user_id,
+            page_token,
+            payload.get("media_meta") or {},
+            payload.get("items") or [],
+            page=int(page_str),
+        )
+        self.tg.answer_callback_query(cq_id)
+        msg_id = msg.get("message_id")
+        if isinstance(msg_id, int) and hasattr(self.tg, "edit_message_text"):
+            try:
+                self.tg.edit_message_text(chat_id, msg_id, text, reply_markup=kb)
+                return
+            except TelegramAPIError:
+                pass
+        self.tg.send_message(chat_id, text, reply_markup=kb)
+
+    def _cb_confirm_transfer(self, cq_id: str, chat_id: str, user_id: str, token: str) -> None:
+        """对 RE0 或需消耗积分的资源增加二次确认，防止手机误触扣分。"""
+        entry = self.storage.get_action(token)
+        if not entry:
+            self.tg.answer_callback_query(cq_id, "该按钮已过期，请重新搜索", show_alert=True)
+            return
+        res = entry["payload"]
+        if not self._check_user_transfer_permission(cq_id, user_id, res):
+            return
+        confirm_token = self.storage.put_action("transfer", user_id, res, ttl_seconds=1800)
+        self.tg.answer_callback_query(cq_id, "请确认转存信息")
+        pts = res.get("points")
+        pts_line = f"{pts} 积分（上限 {self.config.max_re0_points}）" if pts is not None else f"按 RE0 规则（上限 {self.config.max_re0_points} 分）"
+        lines = [
+            "🪙 <b>确认提交 RE0 转存</b>",
+            f"• 作品：<b>{escape_html(res.get('media_title') or res.get('title'))}</b>",
+            f"• 资源：{escape_html(str(res.get('title') or '')[:120])}",
+            f"• 目标网盘：<b>{escape_html(res.get('provider'))}</b>"
+            + (f" | 体积：{escape_html(res['size'])}" if res.get("size") else ""),
+            f"• 积分说明：{escape_html(pts_line)}",
+        ]
+        kb = build_inline_keyboard(
+            [
+                [
+                    {"text": f"✅ 确认转存到 {res.get('provider')}", "callback_data": f"tr:{confirm_token}"},
+                    {"text": "❌ 取消", "callback_data": "noop:cancel"},
+                ]
+            ]
+        )
+        self.tg.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+
+    def _check_user_transfer_permission(
+        self,
+        cq_id: str,
+        user_id: str,
         res: dict[str, Any],
     ) -> bool:
         if self.is_admin(user_id):
             return True
         if not res.get("is_completed"):
             self.tg.answer_callback_query(cq_id, "未完结作品不支持普通用户直接转存，请提交求片通知管理员", show_alert=True)
-            return False
-
-        used = self.storage.count_user_transfers_today(user_id)
-        if used >= self.config.user_daily_transfer_limit:
-            self.tg.answer_callback_query(
-                cq_id,
-                f"今日转存/离线已达上限（{self.config.user_daily_transfer_limit} 次/天），请明天再试或联系管理员",
-                show_alert=True,
-            )
             return False
         return True
 
@@ -1058,7 +1252,6 @@ class UserBotEngine:
     ) -> None:
         self.metrics["transfers_submitted"] += 1
         provider = str(res.get("provider") or "")
-        self.storage.record_user_transfer(user_id, action_label, provider, str(res.get("title") or ""))
 
         # 自动登记一条等待入库提醒，整理入库后自动私聊通知该用户
         media_title = str(res.get("media_title") or res.get("title") or "")
@@ -1085,18 +1278,13 @@ class UserBotEngine:
                 last_note=f"已{action_label}到 {provider}",
             )
 
-        quota_tip = ""
-        if not self.is_admin(user_id):
-            used = self.storage.count_user_transfers_today(user_id)
-            quota_tip = f"\n今日已用额度：{used}/{self.config.user_daily_transfer_limit}"
-
         self.tg.send_message(
             chat_id,
             f"✅ 已提交<b>{escape_html(action_label)}</b>到 <b>{escape_html(provider)}</b>\n"
             f"• 作品：{escape_html(media_title)}\n"
             f"• 资源：{escape_html(str(res.get('title') or '')[:100])}"
             + (f"\n• 返回：{escape_html(api_msg)}" if api_msg else "")
-            + f"{quota_tip}\n\n🔔 已自动为你登记入库提醒，整理进入 Emby 后会第一时间通知你！",
+            + "\n\n🔔 已自动为你登记入库提醒，整理进入 Emby 后会第一时间通知你！",
         )
 
         # 普通用户触发转存时给管理员发一条简报留痕
@@ -1128,9 +1316,8 @@ class UserBotEngine:
             self.tg.answer_callback_query(cq_id, "该按钮已使用或已过期，请重新搜索", show_alert=True)
             return
         res = entry["payload"]
-        if not self._check_user_transfer_permission(cq_id, chat_id, user_id, username, first_name, res):
+        if not self._check_user_transfer_permission(cq_id, user_id, res):
             return
-        # 先消费一次性 token 防止双击重复提交和重复扣 RE0 积分
         if not self.storage.consume_action(token):
             self.tg.answer_callback_query(cq_id, "请勿重复点击", show_alert=True)
             return
@@ -1163,9 +1350,11 @@ class UserBotEngine:
             self.tg.answer_callback_query(cq_id, "该按钮已使用或已过期，请重新搜索", show_alert=True)
             return
         res = entry["payload"]
-        if not self._check_user_transfer_permission(cq_id, chat_id, user_id, username, first_name, res):
+        if not self._check_user_transfer_permission(cq_id, user_id, res):
             return
         if not self.storage.consume_action(token):
+            self.tg.answer_callback_query(cq_id, "请勿重复点击", show_alert=True)
+            return
             self.tg.answer_callback_query(cq_id, "请勿重复点击", show_alert=True)
             return
 
@@ -1382,35 +1571,87 @@ class UserBotEngine:
             rows.append([{"text": "🌐 打开 TgtoDrive 网页", "url": self.config.tgto_web_url}])
         self.tg.send_message(admin_chat_id, text, reply_markup=build_inline_keyboard(rows))
 
-    # ---------- Ingest Watcher (Broadcast + Subscriber Notification) ----------
+    # ---------- Ingest Watcher (Emby-First, Dual-Fingerprint, Episode Batch Merge) ----------
 
-    def _fetch_latest_items(self, limit: int = 25) -> list[dict[str, Any]]:
+    def _fetch_latest_items(self, limit: int = 30) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         src = self.config.ingest_source
+        emby_ok = False
 
-        if src in ("both", "emby"):
+        if src in ("emby_first", "both", "emby"):
             try:
                 collected.extend(self.tgto.get_emby_latest(limit=limit))
+                emby_ok = True
             except TgtoAPIError as exc:
-                self.log(f"[warn] 读取 Emby 最近入库失败（自动兼容其他来源）：{exc}")
+                self.log(f"[warn] 读取 Emby 最近入库失败（自动降级）：{exc}")
 
-        if src in ("both", "organize"):
+        if src in ("both", "organize") or (src == "emby_first" and not emby_ok):
             try:
                 collected.extend(self.tgto.get_organize_history(limit=limit))
             except TgtoAPIError as exc:
                 self.log(f"[warn] 读取网盘整理历史失败：{exc}")
 
         deduped: list[dict[str, Any]] = []
-        seen_fp: set[str] = set()
+        seen_keys: set[str] = set()
         for item in collected:
             fp = item["fingerprint"]
-            if fp not in seen_fp:
-                seen_fp.add(fp)
-                deduped.append(item)
+            tfp = item.get("title_fingerprint") or fp
+            if fp in seen_keys or tfp in seen_keys:
+                continue
+            seen_keys.add(fp)
+            seen_keys.add(tfp)
+            deduped.append(item)
         return deduped
 
+    @staticmethod
+    def _format_episode_range(season: int | None, episodes: list[int]) -> str:
+        s_prefix = f"S{int(season):02d}" if season is not None else ""
+        eps = sorted(set(episodes))
+        if not eps:
+            return s_prefix
+        if len(eps) == 1:
+            return f"{s_prefix}E{eps[0]:02d}" if s_prefix else f"E{eps[0]:02d}"
+        is_contiguous = (eps[-1] - eps[0] + 1) == len(eps)
+        if is_contiguous:
+            span = f"E{eps[0]:02d}-E{eps[-1]:02d}"
+        elif len(eps) <= 4:
+            span = ", ".join(f"E{e:02d}" for e in eps)
+        else:
+            span = f"E{eps[0]:02d}..E{eps[-1]:02d}"
+        head = f"{s_prefix} {span}".strip()
+        return f"{head}（共 {len(eps)} 集）"
+
+    def _merge_ingest_batch(self, unseen_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """将同一剧集同一季的多集入库合并为一条汇总卡片，防止整季入库刷屏。"""
+        merged: list[dict[str, Any]] = []
+        tv_groups: dict[tuple[str, int | None], dict[str, Any]] = {}
+
+        for item in unseen_items:
+            if item["media_type"] == "tv" and item.get("episode") is not None:
+                identity = f"tmdb:{item['tmdb_id']}" if item.get("tmdb_id") is not None else f"title:{item['title'].lower()}:{item.get('year', '')}"
+                key = (identity, item.get("season"))
+                group = tv_groups.get(key)
+                if group is None:
+                    group = {
+                        **item,
+                        "merged_episodes": [int(item["episode"])],
+                        "merged_count": 1,
+                    }
+                    tv_groups[key] = group
+                    merged.append(group)
+                else:
+                    group["merged_episodes"].append(int(item["episode"]))
+                    group["merged_count"] += 1
+                    if not group.get("poster_url") and item.get("poster_url"):
+                        group["poster_url"] = item["poster_url"]
+                    if not group.get("size_label") and item.get("size_label"):
+                        group["size_label"] = item["size_label"]
+            else:
+                merged.append(item)
+        return merged
+
     def check_ingests(self) -> int:
-        items = self._fetch_latest_items(limit=30)
+        items = self._fetch_latest_items(limit=40)
         if not items:
             return 0
 
@@ -1418,7 +1659,11 @@ class UserBotEngine:
         if not baseline_done and not self.config.notify_initial_items:
             for item in items:
                 self.storage.mark_ingest_seen(
-                    item["unique_key"], item["fingerprint"], item["origin"], item["title"]
+                    item["unique_key"],
+                    item["fingerprint"],
+                    item["origin"],
+                    item["title"],
+                    title_fingerprint=item.get("title_fingerprint", ""),
                 )
             self.storage.set_kv("ingest_baseline_ready", "1")
             self.log(f"[info] 首次运行已初始化 {len(items)} 条入库基线，不重复推送历史记录")
@@ -1427,14 +1672,27 @@ class UserBotEngine:
         if not baseline_done:
             self.storage.set_kv("ingest_baseline_ready", "1")
 
-        notified = 0
+        unseen: list[dict[str, Any]] = []
         for item in reversed(items):
-            if self.storage.is_ingest_seen(item["unique_key"], item["fingerprint"]):
+            tfp = item.get("title_fingerprint", "")
+            if self.storage.is_ingest_seen(item["unique_key"], item["fingerprint"], tfp):
                 continue
             self.storage.mark_ingest_seen(
-                item["unique_key"], item["fingerprint"], item["origin"], item["title"]
+                item["unique_key"],
+                item["fingerprint"],
+                item["origin"],
+                item["title"],
+                title_fingerprint=tfp,
             )
-            self._notify_new_ingest(item)
+            unseen.append(item)
+
+        if not unseen:
+            return 0
+
+        merged_cards = self._merge_ingest_batch(unseen)
+        notified = 0
+        for card in merged_cards:
+            self._notify_new_ingest(card)
             notified += 1
             self.metrics["ingests_notified"] += 1
         return notified
@@ -1451,8 +1709,13 @@ class UserBotEngine:
 
     def _notify_new_ingest(self, item: dict[str, Any]) -> None:
         type_cn = "剧集" if item["media_type"] == "tv" else "电影"
+        merged_eps = item.get("merged_episodes")
         ep_line = ""
-        if item.get("season") is not None and item.get("episode") is not None:
+        if isinstance(merged_eps, list) and merged_eps:
+            ep_line = self._format_episode_range(item.get("season"), merged_eps)
+            if len(set(merged_eps)) == 1 and item.get("episode_title"):
+                ep_line += f" · {item['episode_title']}"
+        elif item.get("season") is not None and item.get("episode") is not None:
             ep_line = f"S{int(item['season']):02d}E{int(item['episode']):02d}"
             if item.get("episode_title"):
                 ep_line += f" · {item['episode_title']}"
@@ -1480,6 +1743,7 @@ class UserBotEngine:
         poster_url = item.get("poster_url", "")
         notified_chats: set[str] = set()
 
+        batch_fp = f"{item['fingerprint']}:n{item.get('merged_count', 1)}"
         # 1. 优先精准私聊提交过该片求片/转存/搭车提醒的用户（自动去重，不重复发两条）
         matched_subs = self.storage.find_matching_active_subscriptions(
             item.get("tmdb_id"),
@@ -1487,7 +1751,7 @@ class UserBotEngine:
             item["title"],
         )
         for sub in matched_subs:
-            if sub.get("last_notified_fp") == item["fingerprint"]:
+            if sub.get("last_notified_fp") == batch_fp:
                 continue
             new_status = (
                 "watching"
@@ -1497,7 +1761,7 @@ class UserBotEngine:
             self.storage.update_subscription(
                 int(sub["id"]),
                 status=new_status,
-                last_notified_fp=item["fingerprint"],
+                last_notified_fp=batch_fp,
                 last_note=f"已入库：{ep_line or '完整作品'}",
             )
             sub_chat_id = str(sub.get("tg_chat_id") or "")
@@ -1511,9 +1775,12 @@ class UserBotEngine:
                         self.tg.send_message(sub_chat_id, dm_text)
                     notified_chats.add(sub_chat_id)
                 except TelegramAPIError as exc:
-                    self.log(f"[warn] 私聊通知用户 {sub['tg_user_id']} 失败：{exc}")
+                    if exc.error_code in (400, 403):
+                        self.storage.mark_user_dm_unreachable(str(sub["tg_user_id"]))
+                    else:
+                        self.log(f"[warn] 私聊通知用户 {sub['tg_user_id']} 失败：{exc}")
 
-        # 2. 广播到配置的所有群组/频道（补足主程序仅能通知单一目标的限制）
+        # 2. 广播到配置的所有群组/频道
         if self.config.broadcast_chat_ids:
             self._broadcast_message(message, poster_url=poster_url)
             for raw_target in self.config.broadcast_chat_ids:
@@ -1521,7 +1788,7 @@ class UserBotEngine:
                 if cid:
                     notified_chats.add(cid)
 
-        # 3. 广播私聊给所有白名单普通用户（以及按需给全部管理员），已收过专属提醒的自动跳过
+        # 3. 广播私聊给所有白名单普通用户（以及按需给全部管理员），403 静默跳过防刷日志
         dm_targets: list[str] = []
         if self.config.broadcast_to_whitelist_users:
             dm_targets.extend(sorted(self.config.allowed_user_ids))
@@ -1534,6 +1801,8 @@ class UserBotEngine:
                 continue
             if not self.config.broadcast_to_admins and self.is_admin(uid):
                 continue
+            if self.storage.is_user_dm_unreachable(uid):
+                continue
             try:
                 if poster_url:
                     self.tg.send_photo(uid, poster_url, message)
@@ -1541,7 +1810,10 @@ class UserBotEngine:
                     self.tg.send_message(uid, message)
                 notified_chats.add(uid)
             except TelegramAPIError as exc:
-                self.log(f"[warn] 广播入库通知给用户 {uid} 失败：{exc}")
+                if exc.error_code in (400, 403):
+                    self.storage.mark_user_dm_unreachable(uid)
+                else:
+                    self.log(f"[warn] 广播入库通知给用户 {uid} 失败：{exc}")
 
     def _broadcast_message(self, text: str, poster_url: str = "") -> int:
         sent = 0

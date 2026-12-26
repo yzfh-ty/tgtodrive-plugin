@@ -14,7 +14,7 @@ if str(PLUGIN_DIR) not in sys.path:
 
 from bot_engine import BotConfig, UserBotEngine  # noqa: E402
 from storage import BotStorage  # noqa: E402
-from tg_api import escape_html, parse_chat_target, redact_secrets  # noqa: E402
+from tg_api import TelegramAPIError, escape_html, parse_chat_target, redact_secrets  # noqa: E402
 from tgto_client import (  # noqa: E402
     TgtoAPIError,
     evaluate_completion_status,
@@ -28,8 +28,10 @@ class FakeTelegramClient:
         self.updates = list(updates or [])
         self.sent_messages: list[dict[str, Any]] = []
         self.sent_photos: list[dict[str, Any]] = []
+        self.edited_messages: list[dict[str, Any]] = []
         self.answered_callbacks: list[dict[str, Any]] = []
         self.commands_calls: list[dict[str, Any]] = []
+        self.fail_403_chats: set[str] = set()
 
     def get_me(self) -> dict[str, Any]:
         return {"id": 999000, "username": "demo_user_bot", "first_name": "DemoBot"}
@@ -44,13 +46,22 @@ class FakeTelegramClient:
         return out
 
     def send_message(self, chat_id: int | str, text: str, reply_markup: Any = None, **kwargs: Any) -> dict[str, Any]:
+        if str(chat_id) in self.fail_403_chats:
+            raise TelegramAPIError("Forbidden: bot was blocked by the user", status_code=403, error_code=403)
         entry = {"chat_id": str(chat_id), "text": text, "reply_markup": reply_markup, **kwargs}
         self.sent_messages.append(entry)
         return {"message_id": len(self.sent_messages)}
 
+    def edit_message_text(self, chat_id: int | str, message_id: int, text: str, reply_markup: Any = None, **kwargs: Any) -> dict[str, Any]:
+        entry = {"chat_id": str(chat_id), "message_id": message_id, "text": text, "reply_markup": reply_markup, **kwargs}
+        self.edited_messages.append(entry)
+        return {"message_id": message_id}
+
     def send_photo(self, chat_id: int | str, photo_url: str, caption: str, reply_markup: Any = None, **kwargs: Any) -> dict[str, Any]:
         if not photo_url:
             return self.send_message(chat_id, caption, reply_markup=reply_markup, **kwargs)
+        if str(chat_id) in self.fail_403_chats:
+            raise TelegramAPIError("Forbidden: bot was blocked by the user", status_code=403, error_code=403)
         entry = {
             "chat_id": str(chat_id),
             "photo_url": photo_url,
@@ -187,7 +198,7 @@ class TestTgUserBot(unittest.TestCase):
         self.assertEqual(ing["season"], 1)
         self.assertEqual(ing["episode"], 2)
 
-    def test_completed_movie_direct_search_transfer_quota_and_ingest_notify(self) -> None:
+    def test_completed_movie_sorting_paging_re0_confirm_and_ingest_notify(self) -> None:
         tg = FakeTelegramClient()
         tgto = FakeTgtoClient()
         tgto.search_results = [
@@ -206,9 +217,15 @@ class TestTgUserBot(unittest.TestCase):
             }
         ]
         tgto.details_by_id["693134"] = {"status": "Released", "release_date": "2024-02-27", "overview": "史诗续作"}
+        # 故意把 RE0 放前面、观影免费 115 放后面，且构造 7 条触发翻页
         tgto.resource_results = [
-            {"source": "re0", "title": "Dune.Part.Two.2024.2160p", "provider": "115", "slug": "re0-slug-1", "points": 10},
-            {"source": "guanying", "title": "Dune.Part.Two.2024.1080p", "provider": "115", "share_url": "https://115.com/s/demo"},
+            {"source": "re0", "title": "Dune.Part.Two.2024.2160p", "provider": "115", "slug": "re0-slug-1", "points": 10, "size": "28G"},
+            {"source": "guanying", "title": "Dune.Part.Two.2024.4K", "provider": "115", "share_url": "https://115.com/s/demo", "resolution": "2160p", "size": "30G"},
+            {"source": "re0", "title": "Dune.Part.Two.2024.1080p", "provider": "115", "slug": "re0-slug-2", "points": 20},
+            {"source": "re0", "title": "Dune.Part.Two.2024.720p", "provider": "115", "slug": "re0-slug-3", "points": 30},
+            {"source": "re0", "title": "Dune.Part.Two.2024.123", "provider": "123", "slug": "re0-slug-4", "points": 5},
+            {"source": "guanying", "title": "Dune.Part.Two.magnet", "provider": "magnet", "share_url": "magnet:?xt=urn:btih:abc", "supported_targets": ["115"]},
+            {"source": "guanying", "title": "Dune.Part.Two.page", "link_type": "page", "share_url": "https://example.org/1"},
         ]
 
         config = BotConfig(
@@ -218,7 +235,6 @@ class TestTgUserBot(unittest.TestCase):
             access_mode="whitelist",
             preferred_provider="115",
             max_re0_points=50,
-            user_daily_transfer_limit=1,
             notify_admin_on_user_transfer=True,
             broadcast_to_whitelist_users=True,
             broadcast_to_admins=False,
@@ -226,7 +242,7 @@ class TestTgUserBot(unittest.TestCase):
         )
         engine = UserBotEngine(tg=tg, tgto=tgto, storage=self.storage, config=config, log=lambda _: None)
 
-        # 1. 白名单普通用户搜索已上映电影 -> 详情卡片同时展示“搜索 RE0 / 观影资源并转存”
+        # 1. 白名单普通用户搜片 -> 打开详情 -> 搜资源
         tg.updates = [
             {
                 "update_id": 1,
@@ -239,7 +255,6 @@ class TestTgUserBot(unittest.TestCase):
         ]
         engine.poll_updates_once()
         md_cb = tg.sent_messages[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-
         tg.updates = [
             {
                 "update_id": 2,
@@ -252,11 +267,8 @@ class TestTgUserBot(unittest.TestCase):
             }
         ]
         engine.poll_updates_once()
-        detail_kb = tg.sent_photos[0]["reply_markup"]["inline_keyboard"]
-        rs_cb = detail_kb[0][0]["callback_data"]
-        self.assertTrue(rs_cb.startswith("rs:"))
+        rs_cb = tg.sent_photos[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
 
-        # 2. 点击搜资源 -> 点击第一条转存到 115 -> 成功 + 留痕通知管理员 + 自动登记入库提醒
         tg.sent_messages.clear()
         tg.updates = [
             {
@@ -271,37 +283,59 @@ class TestTgUserBot(unittest.TestCase):
         ]
         engine.poll_updates_once()
         res_kb = tg.sent_messages[0]["reply_markup"]["inline_keyboard"]
-        tr1_cb = res_kb[0][0]["callback_data"]
-        tr2_cb = res_kb[1][0]["callback_data"]
-        self.assertTrue(tr1_cb.startswith("tr:"))
+        # 智能排序验证：第 1 条为免费 115 观影（tr:），第 2 条为 RE0 需二次确认（trc:），末行有“下一页”按钮（rsp:）
+        self.assertTrue(res_kb[0][0]["callback_data"].startswith("tr:"))
+        self.assertIn("免费", res_kb[0][0]["text"])
+        re0_trc_cb = res_kb[1][0]["callback_data"]
+        self.assertTrue(re0_trc_cb.startswith("trc:"))
+        next_page_cb = res_kb[-1][0]["callback_data"]
+        self.assertTrue(next_page_cb.startswith("rsp:"))
 
+        # 2. 验证翻页 + RE0 二次确认（点 trc 不立即转存，点确认后才转存且防双击）
         tg.sent_messages.clear()
         tg.updates = [
             {
                 "update_id": 4,
                 "callback_query": {
-                    "id": "cq_tr1",
-                    "data": tr1_cb,
+                    "id": "cq_page2",
+                    "data": next_page_cb,
                     "from": {"id": 2002, "username": "alice", "first_name": "Alice"},
-                    "message": {"chat": {"id": 2002, "type": "private"}},
+                    "message": {"chat": {"id": 2002, "type": "private"}, "message_id": 99},
                 },
             },
-            # 重复点击同一个按钮被一次性 token 拦截
             {
                 "update_id": 5,
                 "callback_query": {
-                    "id": "cq_tr1_dup",
-                    "data": tr1_cb,
+                    "id": "cq_re0_trc",
+                    "data": re0_trc_cb,
                     "from": {"id": 2002, "username": "alice", "first_name": "Alice"},
                     "message": {"chat": {"id": 2002, "type": "private"}},
                 },
             },
-            # 点击第二条资源触发普通用户每日 1 次上限拦截
+        ]
+        engine.poll_updates_once()
+        self.assertEqual(len(tg.edited_messages), 1)
+        self.assertIn("第 2/2 页", tg.edited_messages[0]["text"])
+        self.assertEqual(len(tgto.transfers), 0)  # 尚未点确认，不扣分！
+
+        confirm_tr_cb = tg.sent_messages[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(confirm_tr_cb.startswith("tr:"))
+        tg.sent_messages.clear()
+        tg.updates = [
             {
                 "update_id": 6,
                 "callback_query": {
-                    "id": "cq_tr2_quota",
-                    "data": tr2_cb,
+                    "id": "cq_re0_confirm",
+                    "data": confirm_tr_cb,
+                    "from": {"id": 2002, "username": "alice", "first_name": "Alice"},
+                    "message": {"chat": {"id": 2002, "type": "private"}},
+                },
+            },
+            {
+                "update_id": 7,
+                "callback_query": {
+                    "id": "cq_re0_dup",
+                    "data": confirm_tr_cb,
                     "from": {"id": 2002, "username": "alice", "first_name": "Alice"},
                     "message": {"chat": {"id": 2002, "type": "private"}},
                 },
@@ -311,11 +345,9 @@ class TestTgUserBot(unittest.TestCase):
         self.assertEqual(len(tgto.transfers), 1)
         self.assertEqual(tgto.transfers[0]["max_points"], 50)
         self.assertEqual(self.storage.get_stats()["transferred"], 1)
-        # 管理员收到留痕简报
         self.assertTrue(any(m["chat_id"] == "1001" and "自主转存" in m["text"] for m in tg.sent_messages))
-        self.assertTrue(any("已达上限" in c["text"] for c in tg.answered_callbacks))
 
-        # 3. 整理入库后：群广播 + 私聊提醒转存者 2002（不重复发两条） + 自动广播给白名单其他用户 2003，且不打扰已有主程序通知的管理员 1001
+        # 3. 整理入库后（emby_first 降级）：群广播 + 私聊提醒 2002 + 广播白名单 2003 + 不打扰管理员 1001
         tg.sent_messages.clear()
         tg.sent_photos.clear()
         tgto.emby_should_fail = True
@@ -341,14 +373,52 @@ class TestTgUserBot(unittest.TestCase):
         )
         self.assertEqual(engine.check_ingests(), 1)
         self.assertTrue(any(m["chat_id"] == "-100999999" and m["message_thread_id"] == 5 for m in tg.sent_messages))
-        # 2002 只收到 1 条专属入库提醒（带海报），不重复收第 2 条
         self.assertEqual(len([p for p in tg.sent_photos if p["chat_id"] == "2002"]), 1)
         self.assertEqual(len([m for m in tg.sent_messages if m["chat_id"] == "2002"]), 0)
-        # 2003 作为白名单普通用户也收到新片入库私聊广播
         self.assertTrue(any(m["chat_id"] == "2003" and "新片入库" in m["text"] and "32.5G" in m["text"] for m in tg.sent_messages))
-        # 管理员 1001 默认不重复收（broadcast_to_admins=False）
         self.assertFalse(any(m["chat_id"] == "1001" for m in tg.sent_messages))
         self.assertEqual(self.storage.get_stats()["in_library"], 1)
+
+    def test_episode_batch_merge_dual_fingerprint_and_403_silent_skip(self) -> None:
+        tg = FakeTelegramClient()
+        tg.fail_403_chats.add("2004")  # 模拟 2004 未启动过 Bot（403）
+        tgto = FakeTgtoClient()
+        config = BotConfig(
+            admin_user_ids={"1001"},
+            allowed_user_ids={"2003", "2004"},
+            broadcast_chat_ids=[],
+            ingest_source="both",
+            broadcast_to_whitelist_users=True,
+        )
+        engine = UserBotEngine(tg=tg, tgto=tgto, storage=self.storage, config=config, log=lambda _: None)
+
+        # 基线初始化
+        tgto.emby_latest = [normalize_ingest_item({"Id": "e0", "Type": "Movie", "Name": "基线", "ProviderIds": {"Tmdb": "1"}}, "emby")]
+        self.assertEqual(engine.check_ingests(), 0)
+
+        # 一次新增同剧集同季 3 集（E01-E03）-> 应合并为 1 条卡片，且 2004 遇 403 被静默标记不可达
+        tgto.emby_latest = [
+            normalize_ingest_item({"Id": "e3", "Type": "Episode", "SeriesName": "乡村爱情", "Year": "2006", "ParentIndexNumber": 7, "IndexNumber": 3, "ProviderIds": {"Tmdb": "49036"}}, "emby"),
+            normalize_ingest_item({"Id": "e2", "Type": "Episode", "SeriesName": "乡村爱情", "Year": "2006", "ParentIndexNumber": 7, "IndexNumber": 2, "ProviderIds": {"Tmdb": "49036"}}, "emby"),
+            normalize_ingest_item({"Id": "e1", "Type": "Episode", "SeriesName": "乡村爱情", "Year": "2006", "ParentIndexNumber": 7, "IndexNumber": 1, "ProviderIds": {"Tmdb": "49036"}}, "emby"),
+        ]
+        self.assertEqual(engine.check_ingests(), 1)
+        msgs_2003 = [m for m in tg.sent_messages if m["chat_id"] == "2003"]
+        self.assertEqual(len(msgs_2003), 1)
+        self.assertIn("S07 E01-E03（共 3 集）", msgs_2003[0]["text"])
+        self.assertTrue(self.storage.is_user_dm_unreachable("2004"))
+
+        # 双指纹防重验证：整理历史无 tmdb_id 上报同一部电影，随后 Emby 带 tmdb_id 上报同一部电影 -> 仅通知 1 次
+        tg.sent_messages.clear()
+        tgto.emby_latest = []
+        tgto.organize_history = [
+            normalize_ingest_item({"id": "org-m1", "status": "success", "title": "奥本海默", "year": "2023"}, "organize")
+        ]
+        self.assertEqual(engine.check_ingests(), 1)
+        tgto.emby_latest = [
+            normalize_ingest_item({"Id": "emby-m1", "Type": "Movie", "Name": "奥本海默", "ProductionYear": 2023, "ProviderIds": {"Tmdb": "872585"}}, "emby")
+        ]
+        self.assertEqual(engine.check_ingests(), 0)
 
     def test_ongoing_tv_notify_admin_and_mark_added_then_auto_ingest(self) -> None:
         tg = FakeTelegramClient()
