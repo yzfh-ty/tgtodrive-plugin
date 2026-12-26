@@ -1,0 +1,365 @@
+{
+  "schema_version": 1,
+  "id": "tg-user-bot",
+  "name": "Telegram 用户交互与入库通知机器人",
+  "version": "0.0.1",
+  "description": "面向普通用户与管理员的同一 Telegram 机器人：严格白名单按 TG ID 分权；已上映电影与已完结剧集支持直搜 RE0/观影并转存到 115（受积分与每日限额保护）；连载剧集与未上映电影走求片通知管理员（支持手动点击「已入库」私聊通知用户）；影片入库自动群广播并私聊提醒。",
+  "author": "yzfh",
+  "entry": "plugin.py",
+  "timeout": 0,
+  "inputs": [
+    {
+      "name": "run_mode",
+      "label": "运行模式",
+      "type": "select",
+      "default": "daemon",
+      "options": [
+        {"label": "长驻轮询模式（实时响应，推荐配合定时保活）", "value": "daemon"},
+        {"label": "单次巡检模式（处理消息 + 查入库后退出，适合每分钟 cron）", "value": "once"},
+        {"label": "连通性自检（仅检测 Bot 与 OpenAPI 连接）", "value": "check"}
+      ],
+      "help": "长驻模式需保持插件不限时执行（timeout=0）；建议额外建一条每 5 分钟的定时任务实现容器重启自动保活。"
+    },
+    {
+      "name": "bot_token",
+      "label": "Telegram Bot Token",
+      "type": "password",
+      "default": "",
+      "placeholder": "留空则读取环境变量 TG_USER_BOT_TOKEN",
+      "help": "从 @BotFather 获取的机器人 Token。推荐优先通过容器环境变量 TG_USER_BOT_TOKEN 配置。"
+    },
+    {
+      "name": "tgto_base_url",
+      "label": "TgtoDrive 容器内 API 地址",
+      "type": "text",
+      "default": "",
+      "placeholder": "留空优先读环境变量 TGTO_OPENAPI_BASE_URL，默认 http://127.0.0.1:12366",
+      "help": "容器内调用 OpenAPI 的地址，通常为 http://127.0.0.1:12366。"
+    },
+    {
+      "name": "tgto_openapi_token",
+      "label": "TgtoDrive OpenAPI 令牌",
+      "type": "password",
+      "default": "",
+      "placeholder": "留空则读取环境变量 TGTO_OPENAPI_TOKEN（推荐）",
+      "help": "在「实用工具 → OpenAPI」创建。推荐通过容器环境变量 TGTO_OPENAPI_TOKEN 传入。"
+    },
+    {
+      "name": "tgto_web_url",
+      "label": "TgtoDrive 网页入口地址（可选）",
+      "type": "url",
+      "default": "",
+      "placeholder": "如 https://tgto.example.com（填后在管理员通知卡片附带快捷跳转按钮）",
+      "help": "仅展示给管理员用于一键打开主程序网页添加追更订阅，不展示给普通用户。"
+    },
+    {
+      "name": "telegram_proxy",
+      "label": "Telegram 代理地址（可选）",
+      "type": "text",
+      "default": "",
+      "placeholder": "如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891",
+      "help": "容器直连 Telegram API 不通时填写代理地址；留空使用容器默认网络。"
+    },
+    {
+      "name": "telegram_api_base",
+      "label": "Telegram API 反代地址（可选）",
+      "type": "text",
+      "default": "https://api.telegram.org",
+      "placeholder": "https://api.telegram.org",
+      "help": "如使用自建 Telegram Bot API 反代可修改此处，默认官方地址。"
+    },
+    {
+      "name": "access_mode",
+      "label": "访问权限模式",
+      "type": "select",
+      "default": "whitelist",
+      "options": [
+        {"label": "严格白名单模式（默认：仅管理员与白名单用户可用）", "value": "whitelist"},
+        {"label": "公开模式（所有普通用户均可使用）", "value": "public"}
+      ],
+      "help": "默认严格白名单：即使白名单留空也仅管理员可用，未加白名单的用户无法搜索、转存或求片；管理员可在 TG 用 /allow 与 /revoke 动态管理。"
+    },
+    {
+      "name": "admin_user_ids",
+      "label": "管理员 TG 用户 ID",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "多个 ID 用逗号或换行分隔，如：123456789",
+      "help": "接收连载剧求片与用户转存简报，支持手动点击「已入库」私聊通知用户、强制搜资源、管理白名单和发广播。"
+    },
+    {
+      "name": "broadcast_chat_ids",
+      "label": "入库通知广播群组/频道 ID",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "如 -1001234567890 或 @mychannel；话题群支持 -1001234567890:12",
+      "help": "新片入库成功时自动向这些群组或频道广播（支持多个，逗号或换行分隔）。"
+    },
+    {
+      "name": "allowed_user_ids",
+      "label": "普通用户白名单（TG 用户 ID）",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "多个 ID 用逗号或换行分隔，如：200012345",
+      "help": "严格白名单模式下，仅管理员、此处填写的 ID 以及管理员通过 /allow 动态放行的用户可使用。"
+    },
+    {
+      "name": "preferred_provider",
+      "label": "首选转存/离线目标网盘",
+      "type": "select",
+      "default": "115",
+      "options": [
+        {"label": "115 网盘", "value": "115"},
+        {"label": "123 云盘", "value": "123"},
+        {"label": "光鸭云盘", "value": "guangya"},
+        {"label": "不限（按资源默认目标）", "value": ""}
+      ],
+      "help": "已上映电影和已完结剧集直搜资源并转存/离线时的目标网盘，默认 115。"
+    },
+    {
+      "name": "resource_sources",
+      "label": "限定资源检索站点（可选）",
+      "type": "text",
+      "default": "",
+      "placeholder": "留空查询全部已启用站点（如 re0、guanying 及插件站）；可填如 re0,guanying",
+      "help": "留空默认查询 TgtoDrive 中全部可用资源站；如需仅查指定站点可逗号分隔填入 key。"
+    },
+    {
+      "name": "max_re0_points",
+      "label": "RE0 单次转存积分上限",
+      "type": "number",
+      "default": 50,
+      "min": 0,
+      "max": 100000,
+      "step": 1,
+      "help": "调用 RE0 转存时强制传递积分上限保护，避免意外扣除高额积分。"
+    },
+    {
+      "name": "user_daily_transfer_limit",
+      "label": "普通用户每日转存/离线次数上限",
+      "type": "number",
+      "default": 5,
+      "min": 1,
+      "max": 200,
+      "step": 1,
+      "help": "按北京时间自然日统计，仅限制白名单普通用户，管理员不受限制。"
+    },
+    {
+      "name": "notify_admin_on_user_transfer",
+      "label": "普通用户自主转存时同步发简报给管理员",
+      "type": "switch",
+      "default": true,
+      "help": "开启后，白名单普通用户直搜并转存/离线已完结作品时，会给管理员发一条轻量留痕简报。"
+    },
+    {
+      "name": "ingest_source",
+      "label": "入库成功监听数据源",
+      "type": "select",
+      "default": "both",
+      "options": [
+        {"label": "双源监听（Emby 最近入库 + 网盘整理历史，自动去重与降级）", "value": "both"},
+        {"label": "仅监听 Emby 最近入库（/api/emby/latest）", "value": "emby"},
+        {"label": "仅监听网盘整理历史（/api/organize-history）", "value": "organize"}
+      ]
+    },
+    {
+      "name": "notify_subscribers_dm",
+      "label": "自动检测到入库时私聊提醒求片/转存用户",
+      "type": "switch",
+      "default": true,
+      "help": "除群组/频道广播外，自动私聊提醒曾提交求片或自主转存该作品的用户。"
+    },
+    {
+      "name": "notify_tv_each_episode",
+      "label": "剧集保持追更提醒（每有新集入库均私聊通知）",
+      "type": "switch",
+      "default": true,
+      "help": "关闭后，剧集首次检测到入库即标记该用户的求片提醒完成。"
+    },
+    {
+      "name": "max_subscriptions_per_user",
+      "label": "单用户待入库求片上限",
+      "type": "number",
+      "default": 20,
+      "min": 1,
+      "max": 500,
+      "step": 1
+    },
+    {
+      "name": "poll_timeout_sec",
+      "label": "Telegram 长轮询超时（秒）",
+      "type": "number",
+      "default": 20,
+      "min": 1,
+      "max": 50,
+      "step": 1
+    },
+    {
+      "name": "ingest_check_interval",
+      "label": "入库巡检间隔（秒）",
+      "type": "number",
+      "default": 60,
+      "min": 15,
+      "max": 86400,
+      "step": 5
+    },
+    {
+      "name": "sub_check_interval",
+      "label": "Emby 状态兜底复核间隔（秒）",
+      "type": "number",
+      "default": 300,
+      "min": 60,
+      "max": 86400,
+      "step": 30
+    },
+    {
+      "name": "max_run_seconds",
+      "label": "长驻模式单次最长运行秒数（0 表示不限）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 2592000,
+      "step": 60
+    },
+    {
+      "name": "notify_initial_items",
+      "label": "首次启动时推送历史最近入库",
+      "type": "switch",
+      "default": false
+    }
+  ],
+  "ui": {
+    "width": "wide",
+    "layout": "stack",
+    "components": [
+      {
+        "type": "alert",
+        "text": "已上映电影与已完结剧集支持白名单用户直搜 RE0/观影并转存到 115；连载中剧集走求片通知管理员在主程序网页手动订阅，管理员可在卡片上点「已入库」私聊通知用户。",
+        "style": {"tone": "primary"}
+      },
+      {
+        "type": "grid",
+        "columns": 3,
+        "children": [
+          {
+            "type": "button",
+            "label": "🧪 连通性自检",
+            "action": "run",
+            "params": {"run_mode": "check"},
+            "style": {"tone": "default", "variant": "outline"}
+          },
+          {
+            "type": "button",
+            "label": "⚡ 单次巡检",
+            "action": "run",
+            "params": {"run_mode": "once"},
+            "style": {"tone": "default", "variant": "soft"}
+          },
+          {
+            "type": "button",
+            "label": "🚀 启动长驻 Bot",
+            "action": "run",
+            "params": {"run_mode": "daemon"},
+            "style": {"tone": "primary"}
+          }
+        ]
+      },
+      {
+        "type": "tabs",
+        "children": [
+          {
+            "type": "group",
+            "label": "基础连接",
+            "children": [
+              {"type": "field", "name": "run_mode"},
+              {"type": "field", "name": "bot_token"},
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "tgto_base_url"},
+                  {"type": "field", "name": "tgto_openapi_token"}
+                ]
+              },
+              {"type": "field", "name": "tgto_web_url"},
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "telegram_proxy"},
+                  {"type": "field", "name": "telegram_api_base"}
+                ]
+              }
+            ]
+          },
+          {
+            "type": "group",
+            "label": "权限与广播",
+            "children": [
+              {"type": "field", "name": "access_mode"},
+              {"type": "field", "name": "admin_user_ids"},
+              {"type": "field", "name": "broadcast_chat_ids"},
+              {"type": "field", "name": "allowed_user_ids"},
+              {"type": "field", "name": "notify_subscribers_dm"}
+            ]
+          },
+          {
+            "type": "group",
+            "label": "完结直搜与转存限额",
+            "children": [
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "preferred_provider"},
+                  {"type": "field", "name": "resource_sources"}
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "max_re0_points"},
+                  {"type": "field", "name": "user_daily_transfer_limit"}
+                ]
+              },
+              {"type": "field", "name": "notify_admin_on_user_transfer"}
+            ]
+          },
+          {
+            "type": "group",
+            "label": "入库通知与高级",
+            "children": [
+              {"type": "field", "name": "ingest_source"},
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "notify_tv_each_episode"},
+                  {"type": "field", "name": "max_subscriptions_per_user"}
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "poll_timeout_sec"},
+                  {"type": "field", "name": "ingest_check_interval"}
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {"type": "field", "name": "sub_check_interval"},
+                  {"type": "field", "name": "max_run_seconds"}
+                ]
+              },
+              {"type": "field", "name": "notify_initial_items"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
