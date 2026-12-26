@@ -89,11 +89,18 @@
     },
     {
       "name": "broadcast_chat_ids",
-      "label": "入库通知广播群组/频道 ID",
+      "label": "群组/频道广播 ID（/broadcast 公告用）",
       "type": "textarea",
       "default": "",
       "placeholder": "如 -1001234567890 或 @mychannel；话题群支持 -1001234567890:12",
-      "help": "新片入库成功时自动向这些群组或频道广播（支持多个，逗号或换行分隔）。"
+      "help": "用于管理员 /broadcast 发送公告；新片入库群广播推荐直接用 TgtoDrive 主程序自带通知机器人（如需由插件补发，可开启下方开关）。"
+    },
+    {
+      "name": "enable_plugin_ingest_broadcast",
+      "label": "由插件额外发送新片入库群广播（默认关闭，防与主程序重复）",
+      "type": "switch",
+      "default": false,
+      "help": "TgtoDrive 主程序自带通知机器人已能推送完整图文入库卡片；保持关闭可避免群里重复发两条通知，插件仅私聊提醒对应求片/转存用户。"
     },
     {
       "name": "allowed_user_ids",
@@ -299,6 +306,7 @@
               {"type": "field", "name": "access_mode"},
               {"type": "field", "name": "admin_user_ids"},
               {"type": "field", "name": "broadcast_chat_ids"},
+              {"type": "field", "name": "enable_plugin_ingest_broadcast"},
               {"type": "field", "name": "allowed_user_ids"},
               {"type": "field", "name": "notify_subscribers_dm"}
             ]

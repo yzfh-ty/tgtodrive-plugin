@@ -313,7 +313,7 @@ class TestTgUserBot(unittest.TestCase):
         self.assertTrue(any(m["chat_id"] == "1001" and "自主转存" in m["text"] for m in tg.sent_messages))
         self.assertTrue(any("已达上限" in c["text"] for c in tg.answered_callbacks))
 
-        # 3. 整理入库后：广播群组 + 私聊提醒 2002
+        # 3. 整理入库后：默认不发重复群广播（由主程序自带通知负责），仅精准私聊提醒 2002
         tg.sent_messages.clear()
         tg.sent_photos.clear()
         tgto.emby_should_fail = True
@@ -327,7 +327,7 @@ class TestTgUserBot(unittest.TestCase):
             normalize_ingest_item({"id": "new-1", "status": "success", "title": "沙丘2", "year": "2024", "tmdb_id": 693134}, "organize"),
         )
         self.assertEqual(engine.check_ingests(), 1)
-        self.assertTrue(any(m["chat_id"] == "-100999999" and m["message_thread_id"] == 5 for m in tg.sent_messages))
+        self.assertFalse(any(m["chat_id"] == "-100999999" for m in tg.sent_messages))
         self.assertTrue(any(p["chat_id"] == "2002" and "已入库" in p["caption"] for p in tg.sent_photos))
         self.assertEqual(self.storage.get_stats()["in_library"], 1)
 
@@ -406,9 +406,11 @@ class TestTgUserBot(unittest.TestCase):
         engine.poll_updates_once()
         admin_card = [m for m in tg.sent_messages if m["chat_id"] == "1001"][0]
         card_kb = admin_card["reply_markup"]["inline_keyboard"]
-        mklib_cb = card_kb[0][1]["callback_data"]
+        # 按钮已合并：第一行仅“🎉 已入库（通知用户）”与“❌ 暂不收录”，第二行为网页跳转
+        mklib_cb = card_kb[0][0]["callback_data"]
         self.assertTrue(mklib_cb.startswith("mklib:"))
-        self.assertEqual(card_kb[1][1]["url"], "https://tgto.example.com")
+        self.assertTrue(card_kb[0][1]["callback_data"].startswith("rj:"))
+        self.assertEqual(card_kb[1][0]["url"], "https://tgto.example.com")
 
         # 3. 管理员点击“🎉 已入库（通知用户）” -> 仅私聊通知 2002，不触发群广播
         tg.sent_messages.clear()

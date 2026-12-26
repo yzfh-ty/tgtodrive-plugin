@@ -19,7 +19,6 @@ from tgto_client import TgtoAPIError, TgtoDriveClient, evaluate_completion_statu
 
 STATUS_LABELS = {
     "requested": "⏳ 已通知管理员",
-    "accepted": "📌 管理员已接单（等待入库）",
     "transferred": "☁️ 已转存（等待入库）",
     "watching": "🔔 等待入库提醒",
     "in_library": "✅ 已入库",
@@ -48,6 +47,7 @@ class BotConfig:
     user_daily_transfer_limit: int = 5
     notify_admin_on_user_transfer: bool = True
     ingest_source: str = "both"  # both | emby | organize
+    enable_plugin_ingest_broadcast: bool = False
     notify_subscribers_dm: bool = True
     notify_tv_each_episode: bool = True
     notify_initial_items: bool = False
@@ -599,9 +599,9 @@ class UserBotEngine:
             f"• TgtoDrive 连接：{escape_html(cap_text)}",
             f"• 访问权限模式：<code>{escape_html(self.config.access_mode)}</code>（管理员 {len(self.config.admin_user_ids)} / 表单白名单 {len(self.config.allowed_user_ids)} / 动态白名单 {len(self.storage.list_whitelist())}）",
             f"• 完结直搜网盘：<code>{escape_html(self.config.preferred_provider or '不限')}</code> | RE0 积分上限：<b>{self.config.max_re0_points}</b> | 普通用户每日限额：<b>{self.config.user_daily_transfer_limit}</b> 次",
-            f"• 入库监听源：<code>{escape_html(self.config.ingest_source)}</code> | 广播目标数：<b>{len(self.config.broadcast_chat_ids)}</b>",
+            f"• 入库监听源：<code>{escape_html(self.config.ingest_source)}</code> | 插件群入库广播：{'开启' if self.config.enable_plugin_ingest_broadcast else '关闭（使用主程序自带通知）'}",
             f"• 已知用户：<b>{stats['users']}</b> | 已记录入库：<b>{stats['seen_ingests']}</b>",
-            f"• 求片/提醒统计：待处理 <b>{stats['requested']}</b> / 待入库 <b>{stats['accepted'] + stats['transferred'] + stats['watching']}</b> / 已入库 <b>{stats['in_library']}</b>",
+            f"• 求片/提醒统计：待处理 <b>{stats['requested']}</b> / 待入库 <b>{stats['transferred'] + stats['watching']}</b> / 已入库 <b>{stats['in_library']}</b>",
             f"• 本次运行指标：消息 {self.metrics['updates_processed']} / 搜片 {self.metrics['searches']} / 搜资源 {self.metrics['resource_searches']} / 转存 {self.metrics['transfers_submitted']} / 通知 {self.metrics['ingests_notified']}",
         ]
         self.tg.send_message(chat_id, "\n".join(lines))
@@ -666,10 +666,8 @@ class UserBotEngine:
             self._cb_piggyback_reminder(cq_id, chat_id, user_id, username, first_name, param)
         elif action == "subc":
             self._cb_cancel_sub(cq_id, chat_id, user_id, param)
-        elif action == "ap":
-            self._cb_admin_handle_request(cq_id, chat_id, user_id, param, accepted=True)
         elif action == "rj":
-            self._cb_admin_handle_request(cq_id, chat_id, user_id, param, accepted=False)
+            self._cb_admin_reject_request(cq_id, chat_id, user_id, param)
         elif action == "mklib":
             self._cb_admin_mark_in_library(cq_id, chat_id, user_id, param)
         elif action == "wla":
@@ -1274,14 +1272,7 @@ class UserBotEngine:
         self.tg.answer_callback_query(cq_id, "已取消")
         self.tg.send_message(chat_id, f"🗑 已取消求片/提醒：<b>#{sub['id']} {escape_html(sub['title'])}</b>")
 
-    def _cb_admin_handle_request(
-        self,
-        cq_id: str,
-        chat_id: str,
-        user_id: str,
-        sub_id_str: str,
-        accepted: bool,
-    ) -> None:
+    def _cb_admin_reject_request(self, cq_id: str, chat_id: str, user_id: str, sub_id_str: str) -> None:
         if not self.is_admin(user_id):
             self.tg.answer_callback_query(cq_id, "仅管理员可操作", show_alert=True)
             return
@@ -1293,37 +1284,17 @@ class UserBotEngine:
             self.tg.answer_callback_query(cq_id, "记录不存在")
             return
 
-        if accepted:
-            self.storage.update_subscription(int(sub["id"]), status="accepted", last_note="管理员已在网页配置")
-            self.tg.answer_callback_query(cq_id, "已标记为已在网页处理")
-            self.tg.send_message(
-                chat_id,
-                f"✅ 已标记 <b>#{sub['id']} {escape_html(sub['title'])}</b> 为「已在网页处理」。\n"
-                "后续影片入库时会自动提醒，或你也可以点击下方按钮手动通知用户已入库。",
-                reply_markup=build_inline_keyboard(
-                    [[{"text": "🎉 已入库（通知用户）", "callback_data": f"mklib:{sub['id']}"}]]
-                ),
-            )
-            if sub.get("tg_chat_id") and str(sub["tg_chat_id"]) != chat_id:
-                try:
-                    self.tg.send_message(
-                        sub["tg_chat_id"],
-                        f"✅ 管理员已接单处理你的求片 <b>{escape_html(sub['title'])}</b>，入库后会第一时间通知你！",
-                    )
-                except TelegramAPIError:
-                    pass
-        else:
-            self.storage.update_subscription(int(sub["id"]), status="cancelled", last_note="管理员标记暂不收录")
-            self.tg.answer_callback_query(cq_id, "已标记暂不收录")
-            self.tg.send_message(chat_id, f"❌ 已标记 <b>#{sub['id']} {escape_html(sub['title'])}</b> 暂不收录。")
-            if sub.get("tg_chat_id") and str(sub["tg_chat_id"]) != chat_id:
-                try:
-                    self.tg.send_message(
-                        sub["tg_chat_id"],
-                        f"ℹ️ 你提交的求片 <b>{escape_html(sub['title'])}</b> 暂未收录。",
-                    )
-                except TelegramAPIError:
-                    pass
+        self.storage.update_subscription(int(sub["id"]), status="cancelled", last_note="管理员标记暂不收录")
+        self.tg.answer_callback_query(cq_id, "已标记暂不收录")
+        self.tg.send_message(chat_id, f"❌ 已标记 <b>#{sub['id']} {escape_html(sub['title'])}</b> 暂不收录。")
+        if sub.get("tg_chat_id") and str(sub["tg_chat_id"]) != chat_id:
+            try:
+                self.tg.send_message(
+                    sub["tg_chat_id"],
+                    f"ℹ️ 你提交的求片 <b>{escape_html(sub['title'])}</b> 暂未收录。",
+                )
+            except TelegramAPIError:
+                pass
 
     def _cb_admin_mark_in_library(self, cq_id: str, chat_id: str, user_id: str, sub_id_str: str) -> None:
         """管理员手动点击“已入库” -> 标记完成并仅私聊通知该求片用户（不重复群广播）。"""
@@ -1394,17 +1365,16 @@ class UserBotEngine:
             f"• 作品：<b>{escape_html(sub['title'])}</b>" + (f" ({escape_html(sub['year'])})" if sub.get("year") else "") + "\n"
             f"• 类型：{type_cn} | TMDB：<code>{escape_html(str(sub.get('tmdb_id') or '-'))}</code>\n"
             f"• 申请人：{escape_html(user_label)}\n\n"
-            "💡 请前往 TgtoDrive 主程序网页核对或添加订阅；处理完后可点下方按钮，或直接点「已入库」私聊通知用户。"
+            "💡 请前往 TgtoDrive 主程序网页配置订阅或转存；若需手动告知用户已完成，可点击下方按钮。"
         )
         rows: list[list[dict[str, str]]] = [
             [
-                {"text": "✅ 已在网页处理", "callback_data": f"ap:{sub['id']}"},
                 {"text": "🎉 已入库（通知用户）", "callback_data": f"mklib:{sub['id']}"},
-            ],
-            [{"text": "❌ 暂不收录", "callback_data": f"rj:{sub['id']}"}],
+                {"text": "❌ 暂不收录", "callback_data": f"rj:{sub['id']}"},
+            ]
         ]
         if self.config.tgto_web_url.startswith(("http://", "https://")):
-            rows[1].append({"text": "🌐 打开 TgtoDrive 网页", "url": self.config.tgto_web_url})
+            rows.append([{"text": "🌐 打开 TgtoDrive 网页", "url": self.config.tgto_web_url}])
         self.tg.send_message(admin_chat_id, text, reply_markup=build_inline_keyboard(rows))
 
     # ---------- Ingest Watcher (Broadcast + Subscriber Notification) ----------
@@ -1495,7 +1465,8 @@ class UserBotEngine:
             lines.append(f"🕒 时间：{escape_html(item['created_at'])}")
         message = "\n".join(lines)
 
-        if self.config.broadcast_chat_ids:
+        # 群/频道全量入库通知默认由 TgtoDrive 主程序自带通知机器人发送，避免重复刷屏；仅在手动开启插件广播开关时发送
+        if self.config.enable_plugin_ingest_broadcast and self.config.broadcast_chat_ids:
             self._broadcast_message(message, poster_url=item.get("poster_url", ""))
 
         matched_subs = self.storage.find_matching_active_subscriptions(

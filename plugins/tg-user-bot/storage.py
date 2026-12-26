@@ -12,7 +12,7 @@ from typing import Any
 from tgto_client import normalize_title
 
 
-ACTIVE_STATUSES = ("requested", "accepted", "transferred", "watching")
+ACTIVE_STATUSES = ("requested", "transferred", "watching")
 
 
 class BotStorage:
@@ -445,7 +445,6 @@ class BotStorage:
             "users": _count("SELECT COUNT(*) FROM users"),
             "seen_ingests": _count("SELECT COUNT(*) FROM seen_ingests"),
             "requested": _count("SELECT COUNT(*) FROM subscriptions WHERE status = 'requested'"),
-            "accepted": _count("SELECT COUNT(*) FROM subscriptions WHERE status = 'accepted'"),
             "transferred": _count("SELECT COUNT(*) FROM subscriptions WHERE status = 'transferred'"),
             "watching": _count("SELECT COUNT(*) FROM subscriptions WHERE status = 'watching'"),
             "in_library": _count("SELECT COUNT(*) FROM subscriptions WHERE status = 'in_library'"),

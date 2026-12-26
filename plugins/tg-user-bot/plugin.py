@@ -73,7 +73,7 @@ def _build_check_ui(result: dict[str, Any]) -> list[dict[str, Any]]:
             "text": (
                 f"本地状态库统计：已知用户 {stats.get('users', 0)} 人，"
                 f"待管理员处理 {stats.get('requested', 0)} 条，"
-                f"待入库提醒 {stats.get('accepted', 0) + stats.get('transferred', 0) + stats.get('watching', 0)} 条，"
+                f"待入库提醒 {stats.get('transferred', 0) + stats.get('watching', 0)} 条，"
                 f"已入库 {stats.get('in_library', 0)} 条。"
             ),
         },
@@ -101,7 +101,7 @@ def _build_summary_ui(summary: dict[str, Any]) -> list[dict[str, Any]]:
                 ["入库通知发送数", str(metrics.get("ingests_notified", 0))],
                 [
                     "待处理 / 待入库 / 已入库",
-                    f"{stats.get('requested', 0)} / {stats.get('accepted', 0) + stats.get('transferred', 0) + stats.get('watching', 0)} / {stats.get('in_library', 0)}",
+                    f"{stats.get('requested', 0)} / {stats.get('transferred', 0) + stats.get('watching', 0)} / {stats.get('in_library', 0)}",
                 ],
             ],
         },
@@ -127,6 +127,7 @@ def run(params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         user_daily_transfer_limit=_to_int(params.get("user_daily_transfer_limit"), 5, min_val=1, max_val=200),
         notify_admin_on_user_transfer=bool(params.get("notify_admin_on_user_transfer", True)),
         ingest_source=str(params.get("ingest_source") or "both"),
+        enable_plugin_ingest_broadcast=bool(params.get("enable_plugin_ingest_broadcast", False)),
         notify_subscribers_dm=bool(params.get("notify_subscribers_dm", True)),
         notify_tv_each_episode=bool(params.get("notify_tv_each_episode", True)),
         notify_initial_items=bool(params.get("notify_initial_items", False)),
