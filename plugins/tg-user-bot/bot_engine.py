@@ -207,6 +207,7 @@ class UserBotEngine:
         next_sub_ts = time.monotonic() + 20.0
         next_prune_ts = time.monotonic() + 300.0
         backoff = 2.0
+        poll_success_log = "[info] Telegram 首次轮询成功"
 
         while not should_stop():
             if self.config.max_run_seconds > 0 and (time.monotonic() - start_ts) >= self.config.max_run_seconds:
@@ -215,8 +216,12 @@ class UserBotEngine:
 
             try:
                 self.poll_updates_once(timeout=self.config.poll_timeout_sec)
+                if poll_success_log:
+                    self.log(poll_success_log)
+                    poll_success_log = ""
                 backoff = 2.0
             except TelegramAPIError as exc:
+                poll_success_log = "[info] Telegram 轮询已恢复"
                 self.metrics["errors"] += 1
                 self.log(f"[error] 拉取 Telegram 消息失败：{exc}")
                 self._sleep_interruptible(backoff, should_stop)

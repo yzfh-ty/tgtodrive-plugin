@@ -1,10 +1,11 @@
-"""tg-user-bot v0.0.1 自动化单元测试（离线 Mock，不访问真实外网）。"""
+"""tg-user-bot 自动化单元测试（离线 Mock，不访问真实外网）。"""
 from __future__ import annotations
 
 import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 from typing import Any
 
@@ -718,11 +719,23 @@ class TestTgUserBot(unittest.TestCase):
         with self.assertRaises(ValueError):
             entry_mod.run({"run_mode": "check"}, {"plugin_dir": str(PLUGIN_DIR), "data_dir": self._tmp.name})
 
+    def test_daemon_logs_poll_success_and_recovery_only_once(self) -> None:
+        tg = FakeTelegramClient()
+        tg.get_updates = Mock(side_effect=[[], [], TelegramAPIError("offline"), [], []])
+        logs = []
+        engine = UserBotEngine(tg, FakeTgtoClient(), self.storage, BotConfig(set(), set(), []), logs.append)
+        engine._sleep_interruptible = Mock()
+        engine.run_daemon(lambda: tg.get_updates.call_count >= 5)
+        self.assertEqual(logs.count("[info] Telegram 首次轮询成功"), 1)
+        self.assertEqual(logs.count("[info] Telegram 轮询已恢复"), 1)
+        self.assertEqual(engine.metrics["errors"], 1)
+
     def test_manifest_json_is_valid(self) -> None:
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["id"], "tg-user-bot")
         self.assertEqual(manifest["schema_version"], 1)
-        self.assertEqual(manifest["version"], "0.0.1")
+        self.assertEqual(manifest["version"], "0.0.2")
+        self.assertEqual(manifest["timeout"], 0)
 
 
 if __name__ == "__main__":
